@@ -11,6 +11,17 @@ a default is provided at the subgraph level, inherited from the enclosing subgra
 
 ## Calibration Nodes
 
+### `board_calibration`
+
+Calibrates multi-camera intrinsics and extrinsics from a stationary floor board and a moving 2x9 asymmetric circle grid using Schur-complement bundle adjustment.
+See [`board_calibration_node`](../lib/nodes/calibration/board_calibration_node.hpp).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `width` | int | `960` | Camera image width in pixels |
+| `height` | int | `540` | Camera image height in pixels |
+| `half_pitch_mm` | double | `18.25` | Asymmetric circle grid half-pitch in millimetres |
+
 ### `dust3r_calibration`
 
 Jointly estimates camera intrinsics and extrinsics using the DUSt3R model.
@@ -111,12 +122,14 @@ _(no configurable parameters — the enabled flag is set programmatically)_
 
 ### `grpc_server`
 
-Exposes sensor data over a gRPC interface.
+Exposes sensor data, calibration snapshots, and stateless pose primitives over the `stargazer::Sensor` gRPC service.
 See [`grpc_server_node`](../lib/nodes/core/grpc_server_node.hpp).
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `address` | string | `""` | Server listen address, e.g. `"0.0.0.0:50051"` |
+| `address` | string | `"0.0.0.0:50051"` | Server listen address, e.g. `"0.0.0.0:50052"` |
+| `tls_enabled` | bool | `false` | Enable TLS server credentials |
+| `lossless` | bool | `false` | Block instead of dropping frames when subscriber queues fill |
 
 ### `image_property`
 
@@ -255,10 +268,17 @@ _(no configurable parameters)_
 
 ### `mvpose_reconstruction`
 
-Multi-view human pose estimation using the MVPose neural network model.
+Stateless multi-view human pose and hand primitive estimation using RTMDet-M, RTMPose-L (with Flip TTA and GPU crop undistortion), pelvis-ray association, Cauchy-IRLS triangulation, and static MLP debiasing.
 See [`mvpose_reconstruct_node`](../lib/nodes/reconstruct/mvpose_reconstruct_node.hpp).
 
-_(no configurable parameters)_
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `model_dir` | string | `"../models/mvpose"` | Directory containing compiled RTMDet/RTMPose and MLP weight files |
+| `flip_tta` | bool | `true` | Enable horizontal Flip TTA on the 12 body joints |
+| `undistort_crops` | bool | `true` | Undistort RTMPose crops directly on GPU |
+| `min_pelvis_y_m` | double | `0.30` | Minimum valid pelvis height in metres (Y-up) |
+| `max_pelvis_y_m` | double | `1.60` | Maximum valid pelvis height in metres (Y-up) |
+| `max_horizontal_radius_m` | double | `2.80` | Maximum horizontal capture radius in metres |
 
 ### `mvp_reconstruction`
 

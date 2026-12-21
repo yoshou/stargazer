@@ -134,3 +134,37 @@ target_link_libraries(test_mast3r_inference PRIVATE
 target_compile_features(test_mast3r_inference PRIVATE cxx_std_20)
 set_target_properties(test_mast3r_inference PROPERTIES CXX_STANDARD 20)
 add_test(NAME test_mast3r_inference COMMAND test_mast3r_inference)
+
+# ---------------------------------------------------------------------------
+# test_pose_primitives: stateless multi-view pose, MLP, and MIGraphX parity tests
+# ---------------------------------------------------------------------------
+add_executable(test_pose_primitives
+    ${CMAKE_CURRENT_LIST_DIR}/test_pose_primitives.cpp
+)
+
+target_include_directories(test_pose_primitives PRIVATE
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/lib
+    ${CMAKE_SOURCE_DIR}/lib/core
+    ${CMAKE_SOURCE_DIR}/lib/pose
+)
+
+target_link_libraries(test_pose_primitives PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    stargazer_mvpose
+    stargazer_preprocess
+    nlohmann_json::nlohmann_json
+    opencv_imgcodecs
+    opencv_imgproc
+    opencv_calib3d
+    pthread
+)
+
+target_compile_definitions(test_pose_primitives PRIVATE
+    STARGAZER_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+target_compile_features(test_pose_primitives PRIVATE cxx_std_20)
+set_target_properties(test_pose_primitives PROPERTIES CXX_STANDARD 20)
+add_test(NAME test_pose_primitives COMMAND test_pose_primitives)

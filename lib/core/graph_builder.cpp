@@ -17,6 +17,7 @@
 #include "coalsack/network/p2p_tcp_talker_node.h"
 #include "coalsack/nodes/fifo_node.h"
 #include "glm_serialize.hpp"
+#include "nodes/calibration/board_calibration_node.hpp"
 #include "nodes/calibration/dust3r_calibration_node.hpp"
 #include "nodes/calibration/dust3r_pose_node.hpp"
 #include "nodes/calibration/extrinsic_calibration_node.hpp"
@@ -565,6 +566,12 @@ void build_graph_from_json(const std::vector<node_def>& nodes,
         if (node.contains_param("address")) {
           n->set_address(node.get_param<std::string>("address"));
         }
+        if (node.contains_param("tls_enabled")) {
+          n->set_tls_enabled(node.get_param<bool>("tls_enabled"));
+        }
+        if (node.contains_param("lossless")) {
+          n->set_lossless(node.get_param<bool>("lossless"));
+        }
         graph_node = n;
         break;
       }
@@ -612,6 +619,24 @@ void build_graph_from_json(const std::vector<node_def>& nodes,
       }
       case node_type::mvpose_reconstruction: {
         auto n = std::make_shared<mvpose_reconstruct_node>();
+        if (node.contains_param("model_dir")) {
+          n->set_model_dir(node.get_param<std::string>("model_dir"));
+        }
+        if (node.contains_param("flip_tta")) {
+          n->set_flip_tta(node.get_param<bool>("flip_tta"));
+        }
+        if (node.contains_param("undistort_crops")) {
+          n->set_undistort_crops(node.get_param<bool>("undistort_crops"));
+        }
+        if (node.contains_param("min_pelvis_y_m")) {
+          n->set_min_pelvis_y_m(node.get_param<double>("min_pelvis_y_m"));
+        }
+        if (node.contains_param("max_pelvis_y_m")) {
+          n->set_max_pelvis_y_m(node.get_param<double>("max_pelvis_y_m"));
+        }
+        if (node.contains_param("max_horizontal_radius_m")) {
+          n->set_max_horizontal_radius_m(node.get_param<double>("max_horizontal_radius_m"));
+        }
         graph_node = n;
         break;
       }
@@ -700,6 +725,20 @@ void build_graph_from_json(const std::vector<node_def>& nodes,
         auto n = std::make_shared<stargazer::mast3r_calibration_node>();
         if (node.contains_param("model_path")) {
           n->set_model_path(node.get_param<std::string>("model_path"));
+        }
+        graph_node = n;
+        break;
+      }
+      case node_type::board_calibration: {
+        auto n = std::make_shared<stargazer::board_calibration_node>();
+        if (node.contains_param("width")) {
+          n->set_width(static_cast<int>(node.get_param<std::int64_t>("width")));
+        }
+        if (node.contains_param("height")) {
+          n->set_height(static_cast<int>(node.get_param<std::int64_t>("height")));
+        }
+        if (node.contains_param("half_pitch_mm")) {
+          n->set_half_pitch_mm(node.get_param<double>("half_pitch_mm"));
         }
         graph_node = n;
         break;

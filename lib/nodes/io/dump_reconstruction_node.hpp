@@ -4,6 +4,7 @@
 #pragma once
 
 #include <sqlite3.h>
+
 #include <cereal/types/string.hpp>
 #include <cereal/types/vector.hpp>
 #include <deque>
@@ -266,6 +267,30 @@ class dump_reconstruction_node : public graph_node {
         matches.push_back(std::move(m));
       }
       out["matches"] = std::move(matches);
+
+      if (!result.persons.empty()) {
+        nlohmann::json persons = nlohmann::json::array();
+        for (const auto& person : result.persons) {
+          nlohmann::json jp;
+          jp["pelvis_center"] = {person.pelvis_center.x, person.pelvis_center.y,
+                                 person.pelvis_center.z};
+          jp["body_bias_applied"] = person.body_bias_applied;
+          jp["weak_body_pairs"] = person.weak_body_pairs;
+          jp["left_hand_observed"] = person.left_hand.observed;
+          jp["left_hand_confidence"] = person.left_hand.digit_confidence;
+          jp["right_hand_observed"] = person.right_hand.observed;
+          jp["right_hand_confidence"] = person.right_hand.digit_confidence;
+          nlohmann::json kps3d = nlohmann::json::array();
+          for (size_t k = 0; k < person.keypoints3d.size(); ++k) {
+            const float c = (k < person.keypoints_conf.size()) ? person.keypoints_conf[k] : 0.0f;
+            kps3d.push_back(
+                {person.keypoints3d[k].x, person.keypoints3d[k].y, person.keypoints3d[k].z, c});
+          }
+          jp["keypoints3d"] = std::move(kps3d);
+          persons.push_back(std::move(jp));
+        }
+        out["persons"] = std::move(persons);
+      }
 
       const auto payload = out.dump();
       queue.emplace_back(timestamp, payload);

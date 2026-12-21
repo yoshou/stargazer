@@ -195,3 +195,60 @@ target_compile_options(stargazer_grpc_server
 
 set_target_properties(stargazer_grpc_server PROPERTIES
     CXX_STANDARD 20)
+
+# Headless multi-view pose primitive gRPC streamer & replay runner
+add_executable(stargazer_pose_stream
+    ${CMAKE_CURRENT_LIST_DIR}/pose_stream_app.cpp
+)
+
+add_dependencies(stargazer_pose_stream
+    stargazer
+    stargazer_sensor_grpc_proto
+    stargazer_voxelpose
+    stargazer_preprocess
+    stargazer_mvpose
+    stargazer_mvp
+)
+
+target_link_directories(stargazer_pose_stream
+    PRIVATE
+    ${VCPKG_ROOT}/installed/x64-linux/lib/
+)
+
+target_link_libraries(stargazer_pose_stream
+    PRIVATE
+    stargazer
+    stargazer_sensor_grpc_proto
+    stargazer_voxelpose
+    stargazer_preprocess
+    stargazer_mvpose
+    stargazer_mvp
+    opencv_imgproc
+    opencv_imgcodecs
+    opencv_features2d
+    opencv_calib3d
+    opencv_aruco
+    opencv_dnn
+    JPEG::JPEG
+    lz4::lz4
+    Ceres::ceres
+    unofficial::sqlite3::sqlite3
+    nlohmann_json::nlohmann_json
+    gRPC::grpc++
+    spdlog::spdlog_header_only
+    cereal::cereal
+    Boost::asio
+    glm::glm
+    $<$<NOT:$<BOOL:${WIN32}>>:pthread>
+    $<$<NOT:$<BOOL:${WIN32}>>:dl>
+)
+
+target_compile_options(stargazer_pose_stream
+    PRIVATE
+    $<$<CXX_COMPILER_ID:Clang>:-Wall -Wextra -Wno-unused-parameter>
+    $<$<CXX_COMPILER_ID:Clang>:$<$<CONFIG:RELEASE>:-O2>>
+    $<$<CXX_COMPILER_ID:Clang>:$<$<CONFIG:DEBUG>:-g -O0>>
+)
+
+set_target_properties(stargazer_pose_stream PROPERTIES
+    CXX_STANDARD 20)

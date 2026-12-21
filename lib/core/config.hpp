@@ -72,6 +72,7 @@ enum class node_type {
   dust3r_pose_estimation,
   dust3r_calibration,
   mast3r_calibration,
+  board_calibration,
 };
 
 std::string get_node_type_name(node_type type);

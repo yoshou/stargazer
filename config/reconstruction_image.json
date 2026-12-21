@@ -453,7 +453,8 @@
           "name": "grpc_server",
           "type": "grpc_server",
           "inputs": {
-            "sphere": "ordering"
+            "sphere": "ordering",
+            "pose_primitives": "reconstruct"
           },
           "address": "0.0.0.0:50052"
         },

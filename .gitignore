@@ -6,6 +6,8 @@ app/fonts/fontawesome/
 models/**/*.onnx.data
 models/**/*.onnx
 models/**/*.trt
+models/**/*.mxr
+models/**/*.bin
 models/**/*.so
 scripts/_grpc_stubs/
 **/__pycache__/

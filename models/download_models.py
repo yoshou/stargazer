@@ -24,6 +24,8 @@ def main():
         "mast3r/mast3r_512x288.onnx",
         "mast3r/mast3r_512x288.onnx.data",
         "mvpose/associator.onnx",
+        "mvpose/body_offsets_mlp.bin",
+        "mvpose/hand_denoise_mlp.bin",
         "mvpose/libmmdeploy_tensorrt_ops.so",
         "mvpose/rtmdet_m_640-8xb32_coco-person-fp16.trt",
         "mvpose/rtmdet_m_640-8xb32_coco-person.onnx",

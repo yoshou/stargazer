@@ -3,8 +3,10 @@
 /// @ingroup reconstruction_nodes
 #pragma once
 
+#include <cmath>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "coalsack/core/graph_proc_registry.h"
 #include "messages.hpp"
@@ -52,7 +54,15 @@ class reconstruction_result_markers_node : public coalsack::graph_node {
     }
 
     auto marker_msg = std::make_shared<float3_list_message>();
-    marker_msg->set_data(result_msg->get_result().points3d);
+    std::vector<float3> finite_points;
+    const auto& src_points = result_msg->get_result().points3d;
+    finite_points.reserve(src_points.size());
+    for (const auto& pt : src_points) {
+      if (std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z)) {
+        finite_points.push_back(pt);
+      }
+    }
+    marker_msg->set_data(std::move(finite_points));
     marker_msg->set_frame_number(result_msg->get_frame_number());
     marker_msg->set_timestamp(result_msg->get_timestamp());
     output->send(marker_msg);

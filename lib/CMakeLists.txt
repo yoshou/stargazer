@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.18)
 
-set(ENABLE_CUDA ON TRUE CACHE BOOL "Enable CUDA support")
+option(ENABLE_CUDA "Enable CUDA support" OFF)
 
 if (ENABLE_CUDA)
     enable_language(CUDA)
@@ -122,7 +122,7 @@ if (ENABLE_CUDA)
         cereal::cereal
     )
 else()
-    set_target_properties(stargazer_voxelpose PROPERTIES
+    set_target_properties(stargazer_preprocess PROPERTIES
         CXX_STANDARD 20
         LINKER_LANGUAGE HIP C CXX)
 
@@ -145,6 +145,12 @@ endif()
 
 add_library(stargazer_mvpose
     ${CMAKE_CURRENT_LIST_DIR}/pose/mvpose.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose/robust_triangulation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose/multiview_association.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose/body_bias_mlp.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/pose/hand_denoise_mlp.cpp
+    $<$<BOOL:${ENABLE_CUDA}>:${CMAKE_CURRENT_LIST_DIR}/pose/rtm_inference_trt.cpp>
+    $<$<NOT:$<BOOL:${ENABLE_CUDA}>>:${CMAKE_CURRENT_LIST_DIR}/pose/rtm_inference_mgx.cpp>
 )
 
 target_include_directories(stargazer_mvpose
@@ -157,23 +163,35 @@ target_include_directories(stargazer_mvpose
 target_compile_definitions(stargazer_mvpose
     PUBLIC
     $<$<BOOL:${ENABLE_CUDA}>:USE_CUDA>
+    $<$<NOT:$<BOOL:${ENABLE_CUDA}>>:USE_MIGRAPHX>
 )
 
 if (ENABLE_CUDA)
     target_link_libraries(stargazer_mvpose
+        stargazer_preprocess
         glm::glm
         Eigen3::Eigen
         opencv_imgproc
+        opencv_calib3d
+        opencv_dnn
         $<$<BOOL:${ENABLE_ONNXRUNTIME_EXT}>:${ONNXRUNTIME_LIBS}>
         CUDA::cudart
         CUDA::cuda_driver
         nvinfer
+        spdlog::spdlog_header_only
     )
 else()
     target_link_libraries(stargazer_mvpose
+        stargazer_preprocess
         glm::glm
         Eigen3::Eigen
         opencv_imgproc
+        opencv_calib3d
+        opencv_dnn
+        hip::host
+        migraphx::c
+        /opt/rocm/lib/migraphx/lib/libmigraphx_tf.so
+        spdlog::spdlog_header_only
     )
 endif()
 
@@ -263,6 +281,8 @@ else()
         opencv_imgproc
         opencv_calib3d
         opencv_flann
+        hip::host
+        $<$<BOOL:${ENABLE_ONNXRUNTIME_EXT}>:${ONNXRUNTIME_LIBS}>
         spdlog::spdlog_header_only
         cereal::cereal
     )
@@ -309,6 +329,7 @@ add_library(stargazer
     ${CMAKE_CURRENT_LIST_DIR}/reconstruction/reconstruction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/calibration/bundle_adjust_data.cpp
     ${CMAKE_CURRENT_LIST_DIR}/calibration/calibration.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/calibration/board_calibration.cpp
 )
 
 target_compile_definitions(stargazer

@@ -11,10 +11,35 @@ service Sensor {
   rpc PublishSE3(stream SE3Message) returns (google.protobuf.Empty) {}
   rpc PublishCameraImage(stream CameraImageMessage) returns (google.protobuf.Empty) {}
   rpc PublishInertial(stream InertialMessage) returns (google.protobuf.Empty) {}
+
+  // Emit the latest calibration immediately on subscribe and on every parameter update.
+  rpc SubscribeCalibration(SubscribeRequest) returns (stream CalibrationSnapshot) {}
+
+  // Stream stateless per-frame 2D/3D pose and denoised hand primitives.
+  rpc SubscribePosePrimitives(PosePrimitiveSubscribeRequest) returns (stream PosePrimitiveFrame) {}
+}
+
+enum KeypointLayout {
+  KEYPOINT_LAYOUT_UNSPECIFIED = 0;
+  KEYPOINT_LAYOUT_COCO_17 = 1;
+  KEYPOINT_LAYOUT_COCO_WHOLEBODY_65 = 2;   // [0..22, 91..132] (default)
+  KEYPOINT_LAYOUT_COCO_WHOLEBODY_133 = 3;  // Full COCO-WholeBody 133
+}
+
+enum CoordinateConvention {
+  COORDINATE_CONVENTION_UNSPECIFIED = 0;
+  COORDINATE_CONVENTION_RIGHT_HANDED_Y_UP_METERS = 1;  // Right-handed Y-up, metres, floor Y=0
 }
 
 message SubscribeRequest {
   string name = 1;
+}
+
+message PosePrimitiveSubscribeRequest {
+  string name = 1;
+  bool include_2d = 2;        // Include per-view undistorted 2D detections
+  bool include_3d = 3;        // Include single-frame 3D candidates and hand primitives
+  KeypointLayout layout = 4;  // Default: KEYPOINT_LAYOUT_COCO_WHOLEBODY_65
 }
 
 message CircleMessage {
@@ -81,7 +106,7 @@ message Sphere {
 message Matrix {
   uint32 rows = 1;
   uint32 cols = 2;
-  repeated double values = 3 [packed=true];
+  repeated double values = 3 [packed = true];
 }
 
 message Quat {
@@ -145,4 +170,95 @@ message InertialMessage {
   string name = 1;
   int64 timestamp = 2;
   repeated Inertial values = 3;
+}
+
+message CalibratedCamera {
+  string name = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  CameraIntrinsics intrinsics = 4;
+  // World-to-camera rotation (row-major 3x3 = 9 elements) in scene frame (OpenCV optical frame).
+  repeated double rotation_row_major = 5 [packed = true];
+  // World-to-camera translation in metres.
+  Vector3D translation = 6;
+}
+
+message CalibrationSnapshot {
+  uint64 version = 1;
+  CoordinateConvention convention = 2;
+  KeypointLayout default_layout = 3;
+  repeated CalibratedCamera cameras = 4;
+}
+
+message BBox2D {
+  float left = 1;
+  float top = 2;
+  float right = 3;
+  float bottom = 4;
+  float score = 5;
+}
+
+message PersonDetection2D {
+  BBox2D bbox = 1;
+  // Packed [u0, v0, s0, u1, v1, s1, ...] (length = 3 * num_keypoints).
+  // Undistorted pixel coordinates matching P = K; missing keypoints have score = 0.
+  repeated float keypoints_uvs = 2 [packed = true];
+  bool undistorted = 3;
+  bool flip_tta_body = 4;
+}
+
+message ViewDetections {
+  uint32 camera_index = 1;
+  string camera_name = 2;
+  int64 capture_timestamp_us = 3;
+  float sync_delta_ms = 4;
+  bool dropped = 5;
+  repeated PersonDetection2D detections = 6;
+}
+
+message ViewDetectionRef {
+  uint32 camera_index = 1;
+  uint32 detection_index = 2;
+  bool chain_consistent = 3;
+  // Bias-corrected and occlusion-weighted 12 body joints (RTM order).
+  // Packed [u, v, effective_score, ...] (length = 36), ready for multi-frame 2D BA.
+  repeated float corrected_body_uvs = 4 [packed = true];
+}
+
+message HandPrimitive3D {
+  // Denoised 21 hand landmarks [x, y, z, ...] in metres (Y-up, length = 63).
+  repeated float landmarks_xyz = 1 [packed = true];
+  // 5 fingers x 2 joints (PIP, DIP) flexion angles in degrees (length = 10).
+  repeated float flexion_deg = 2 [packed = true];
+  // Per-digit confidence in [0, 1] after 2-view evidence and anatomical gates (length = 5).
+  repeated float digit_confidence = 3 [packed = true];
+  // True when digit_confidence <= 0.22 (length = 5).
+  repeated bool digit_inferred = 4 [packed = true];
+  // True when at least one raw hand landmark was validly triangulated.
+  bool observed = 5;
+  // Per-landmark raw triangulation validity (>= 2 inlier views, length = 21).
+  repeated bool raw_valid = 6 [packed = true];
+}
+
+message PersonPrimitive3D {
+  // Intentionally carries no cross-frame track ID (frame-local candidate).
+  repeated ViewDetectionRef sources = 1;
+  // Triangulated keypoints [x, y, z, conf, ...] in metres (Y-up, length = 4 * num_keypoints).
+  // Invalid keypoints (inlier_views < 2) have conf = 0.
+  repeated float keypoints_xyzc = 2 [packed = true];
+  repeated uint32 inlier_views = 3 [packed = true];
+  repeated bool weak_body_pairs = 4 [packed = true];
+  Vector3D pelvis_center = 5;
+  bool body_bias_applied = 6;
+  HandPrimitive3D left_hand = 7;
+  HandPrimitive3D right_hand = 8;
+}
+
+message PosePrimitiveFrame {
+  uint64 frame_number = 1;
+  int64 timestamp_us = 2;
+  uint64 calibration_version = 3;
+  KeypointLayout layout = 4;
+  repeated ViewDetections views = 5;
+  repeated PersonPrimitive3D persons = 6;
 }

@@ -144,6 +144,8 @@ static node_type get_node_type(const std::string& type) {
     return node_type::dust3r_calibration;
   } else if (type == "mast3r_calibration") {
     return node_type::mast3r_calibration;
+  } else if (type == "board_calibration") {
+    return node_type::board_calibration;
   }
   throw std::runtime_error("Invalid node type");
 }
@@ -268,6 +270,8 @@ std::string get_node_type_name(node_type type) {
       return "dust3r_calibration";
     case node_type::mast3r_calibration:
       return "mast3r_calibration";
+    case node_type::board_calibration:
+      return "board_calibration";
   }
   throw std::runtime_error("Invalid node type");
 }

@@ -1,1741 +1,394 @@
 #include "mvpose.hpp"
 
-#include <dlfcn.h>
 #include <spdlog/spdlog.h>
 
-#include <Eigen/Core>
-#include <Eigen/Dense>
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
-#include <fstream>
-#include <glm/ext.hpp>
-#include <iostream>
-#include <numeric>
-#include <opencv2/calib3d/calib3d.hpp>
-#include <opencv2/imgcodecs/imgcodecs.hpp>
+#include <limits>
+#include <opencv2/calib3d.hpp>
 
-#include "preprocess.hpp"
-
-using namespace stargazer;
-
-#ifdef USE_CUDA
-
-#include <NvInfer.h>
-#include <cuda_runtime.h>
-
-class Logger : public nvinfer1::ILogger {
- public:
-  void log(ILogger::Severity severity, const char* msg) noexcept override {
-    if (severity == nvinfer1::ILogger::Severity::kINFO) {
-      spdlog::info(msg);
-    } else if (severity == nvinfer1::ILogger::Severity::kERROR) {
-      spdlog::error(msg);
-    }
-  }
-};
-
-#define CUDA_SAFE_CALL(func)                                                                       \
-  do {                                                                                             \
-    cudaError_t err = (func);                                                                      \
-    if (err != cudaSuccess) {                                                                      \
-      fprintf(stderr, "[Error] %s (error code: %d) at %s line %d\n", cudaGetErrorString(err), err, \
-              __FILE__, __LINE__);                                                                 \
-      exit(err);                                                                                   \
-    }                                                                                              \
-  } while (0)
-
-#define ENABLE_ONNXRUNTIME
-
-#ifdef ENABLE_ONNXRUNTIME
-#include <cpu_provider_factory.h>
-#include <onnxruntime_cxx_api.h>
+#include "robust_triangulation.hpp"
 
 namespace stargazer::mvpose {
-class dnn_inference_pose {
-  std::vector<uint8_t> model_data;
 
-  Ort::Env env{ORT_LOGGING_LEVEL_WARNING};
-  Ort::Session session;
-  Ort::IoBinding io_binding;
-  Ort::MemoryInfo info_cuda{"Cuda", OrtDeviceAllocator, 0, OrtMemTypeDefault};
+namespace {
 
-  float* input_data = nullptr;
-  float* simcc_x_data = nullptr;
-  float* simcc_y_data = nullptr;
-
-  std::vector<std::string> input_node_names;
-  std::vector<std::string> output_node_names;
-
-  std::unordered_map<std::string, std::vector<int64_t>> input_node_dims;
-  std::unordered_map<std::string, std::vector<int64_t>> output_node_dims;
-
-  uint8_t* input_image_data = nullptr;
-
- public:
-  static const int max_input_image_width = 1920;
-  static const int max_input_image_height = 1080;
-
-  static const int image_width = 288;
-  static const int image_height = 384;
-
-  static const auto num_joints = 133;
-
-  dnn_inference_pose(const std::vector<uint8_t>& model_data, size_t max_batch_size)
-      : session(nullptr), io_binding(nullptr) {
-    // Create session
-    Ort::SessionOptions session_options;
-    session_options.SetIntraOpNumThreads(4);
-    session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
-
-    try {
-      OrtCUDAProviderOptions cuda_options{};
-
-      cuda_options.device_id = 0;
-      cuda_options.arena_extend_strategy = 1;
-      cuda_options.gpu_mem_limit = 2ULL * 1024 * 1024 * 1024;
-      cuda_options.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchExhaustive;
-      cuda_options.do_copy_in_default_stream = 1;
-
-      session_options.AppendExecutionProvider_CUDA(cuda_options);
-    } catch (const Ort::Exception& e) {
-      spdlog::info(e.what());
+std::string resolve_weight_path(const std::string& configured, const std::string& filename) {
+  namespace fs = std::filesystem;
+  std::vector<fs::path> candidates = {
+      fs::path(configured),
+      fs::path("models/mvpose") / filename,
+      fs::path("../models/mvpose") / filename,
+      fs::path("../../models/mvpose") / filename,
+  };
+  for (const auto& p : candidates) {
+    if (!p.empty() && fs::exists(p)) {
+      return p.string();
     }
-
-    Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_CPU(session_options, 0));
-
-    session = Ort::Session(env, model_data.data(), model_data.size(), session_options);
-    io_binding = Ort::IoBinding(session);
-
-    Ort::AllocatorWithDefaultOptions allocator;
-
-    // Iterate over all input nodes
-    const size_t num_input_nodes = session.GetInputCount();
-    for (size_t i = 0; i < num_input_nodes; i++) {
-      const auto input_name = session.GetInputNameAllocated(i, allocator);
-      input_node_names.push_back(input_name.get());
-
-      const auto type_info = session.GetInputTypeInfo(i);
-      const auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
-      const auto input_shape = tensor_info.GetShape();
-      input_node_dims[input_name.get()] = input_shape;
-    }
-
-    // Iterate over all output nodes
-    const size_t num_output_nodes = session.GetOutputCount();
-    for (size_t i = 0; i < num_output_nodes; i++) {
-      const auto output_name = session.GetOutputNameAllocated(i, allocator);
-      output_node_names.push_back(output_name.get());
-
-      const auto type_info = session.GetOutputTypeInfo(i);
-      const auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
-      const auto output_shape = tensor_info.GetShape();
-      output_node_dims[output_name.get()] = output_shape;
-    }
-    assert(input_node_names.size() == 1);
-    assert(input_node_names[0] == "input");
-
-    assert(output_node_names.size() == 2);
-    assert(output_node_names[0] == "simcc_x");
-    assert(output_node_names[1] == "simcc_y");
-
-    const auto&& image_size = cv::Size(image_width, image_height);
-
-    const auto input_size = image_size.width * image_size.height * 3 * max_batch_size;
-    CUDA_SAFE_CALL(cudaMalloc(&input_data, input_size * sizeof(float)));
-
-    const auto simcc_x_size = image_size.width * 2 * num_joints * max_batch_size;
-    CUDA_SAFE_CALL(cudaMalloc(&simcc_x_data, simcc_x_size * sizeof(float)));
-
-    const auto simcc_y_size = image_size.height * 2 * num_joints * max_batch_size;
-    CUDA_SAFE_CALL(cudaMalloc(&simcc_y_data, simcc_y_size * sizeof(float)));
-
-    CUDA_SAFE_CALL(cudaMalloc(&input_image_data,
-                              max_input_image_width * max_input_image_height * 3 * max_batch_size));
   }
-
-  ~dnn_inference_pose() {
-    CUDA_SAFE_CALL(cudaFree(input_data));
-    CUDA_SAFE_CALL(cudaFree(input_image_data));
-    CUDA_SAFE_CALL(cudaFree(simcc_x_data));
-    CUDA_SAFE_CALL(cudaFree(simcc_y_data));
-  }
-
-  void process(const cv::Mat& image, const cv::Rect2f& rect, roi_data& roi) {
-    const auto&& image_size = cv::Size(image_width, image_height);
-
-    {
-      const auto& data = image;
-
-      const auto get_scale = [](const cv::Size2f& image_size, const cv::Size2f& resized_size) {
-        float w_pad, h_pad;
-        if (image_size.width / resized_size.width < image_size.height / resized_size.height) {
-          w_pad = image_size.height / resized_size.height * resized_size.width;
-          h_pad = image_size.height;
-        } else {
-          w_pad = image_size.width;
-          h_pad = image_size.width / resized_size.width * resized_size.height;
-        }
-
-        return cv::Size2f(w_pad * 1.2 / 200.0, h_pad * 1.2 / 200.0);
-      };
-
-      const auto input_image_width = data.size().width;
-      const auto input_image_height = data.size().height;
-
-      assert(input_image_width <= max_input_image_width);
-      assert(input_image_height <= max_input_image_height);
-
-      const auto scale = get_scale(rect.size(), image_size);
-      const auto center =
-          cv::Point2f(rect.x + rect.size().width / 2.0, rect.y + rect.size().height / 2.0);
-      const auto rotation = 0.0;
-
-      roi = {{scale.width, scale.height}, rotation, {center.x, center.y}};
-
-      const auto trans = get_transform(center, scale, image_size);
-
-      const std::array<float, 3> mean = {0.485, 0.456, 0.406};
-      const std::array<float, 3> std = {0.229, 0.224, 0.225};
-
-      CUDA_SAFE_CALL(cudaMemcpy2D(input_image_data, input_image_width * 3, data.data, data.step,
-                                  data.cols * 3, data.rows, cudaMemcpyHostToDevice));
-
-      preprocess_cuda(input_image_data, input_image_width, input_image_height,
-                      input_image_width * 3, input_data, image_size.width, image_size.height,
-                      image_size.width, trans, mean, std);
-    }
-
-    CUDA_SAFE_CALL(cudaDeviceSynchronize());
-
-    inference();
-  }
-
-  void inference() {
-    assert(input_node_names.size() == 1);
-    assert(input_node_names[0] == "input");
-
-    assert(output_node_names.size() == 2);
-    assert(output_node_names[0] == "simcc_x");
-    assert(output_node_names[1] == "simcc_y");
-
-    std::vector<const char*> input_node_names;
-    { input_node_names.push_back(this->input_node_names[0].c_str()); }
-
-    std::vector<const char*> output_node_names;
-    {
-      output_node_names.push_back(this->output_node_names[0].c_str());
-      output_node_names.push_back(this->output_node_names[1].c_str());
-    }
-
-    io_binding.ClearBoundInputs();
-    io_binding.ClearBoundOutputs();
-
-    std::vector<Ort::Value> input_tensors;
-    {
-      auto dims = input_node_dims.at(input_node_names[0]);
-      dims[0] = 1;
-
-      const auto input_size =
-          std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
-      Ort::Value input_tensor = Ort::Value::CreateTensor<float>(info_cuda, input_data, input_size,
-                                                                dims.data(), dims.size());
-
-      io_binding.BindInput(input_node_names[0], input_tensor);
-
-      input_tensors.emplace_back(std::move(input_tensor));
-    }
-
-    std::vector<Ort::Value> output_tensors;
-    {
-      auto dims = output_node_dims.at(output_node_names[0]);
-      dims[0] = 1;
-      dims[1] = num_joints;
-      const auto simcc_x_size =
-          std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
-
-      Ort::Value simcc_x_tensor = Ort::Value::CreateTensor<float>(
-          info_cuda, simcc_x_data, simcc_x_size, dims.data(), dims.size());
-
-      io_binding.BindOutput(output_node_names[0], simcc_x_tensor);
-
-      output_tensors.emplace_back(std::move(simcc_x_tensor));
-    }
-
-    {
-      auto dims = output_node_dims.at(output_node_names[1]);
-      dims[0] = 1;
-      dims[1] = num_joints;
-      const auto simcc_y_size =
-          std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
-
-      Ort::Value simcc_y_tensor = Ort::Value::CreateTensor<float>(
-          info_cuda, simcc_y_data, simcc_y_size, dims.data(), dims.size());
-
-      io_binding.BindOutput(output_node_names[1], simcc_y_tensor);
-
-      output_tensors.emplace_back(std::move(simcc_y_tensor));
-    }
-
-    io_binding.SynchronizeInputs();
-
-    session.Run(Ort::RunOptions{nullptr}, io_binding);
-
-    io_binding.SynchronizeOutputs();
-  }
-
-  void copy_simcc_x_to_cpu(float* simcc_x) const {
-    CUDA_SAFE_CALL(cudaMemcpy(simcc_x, simcc_x_data, image_width * 2 * num_joints * sizeof(float),
-                              cudaMemcpyDeviceToHost));
-  }
-
-  void copy_simcc_y_to_cpu(float* simcc_y) const {
-    CUDA_SAFE_CALL(cudaMemcpy(simcc_y, simcc_y_data, image_height * 2 * num_joints * sizeof(float),
-                              cudaMemcpyDeviceToHost));
-  }
-
-  const float* get_simcc_x() const { return simcc_x_data; }
-
-  const float* get_simcc_y() const { return simcc_y_data; }
-};
-
-class dnn_inference_pose_trt {
-  std::vector<uint8_t> model_data;
-
-  void* plugin_handler;
-  Logger logger;
-  nvinfer1::IRuntime* infer;
-  nvinfer1::ICudaEngine* engine;
-  nvinfer1::IExecutionContext* context;
-
-  cudaStream_t stream;
-
-  float* input_data = nullptr;
-  float* simcc_x_data = nullptr;
-  float* simcc_y_data = nullptr;
-
-  uint8_t* input_image_data = nullptr;
-
- public:
-  static const int max_input_image_width = 1920;
-  static const int max_input_image_height = 1080;
-
-  static const int image_width = 288;
-  static const int image_height = 384;
-
-  static const auto num_joints = 133;
-
-  size_t max_batch_size = 4;
-  size_t max_num_people;
-
-  dnn_inference_pose_trt(const std::vector<uint8_t>& model_data, size_t max_num_people)
-      : max_num_people(max_num_people) {
-    plugin_handler = dlopen("../models/mvpose/libmmdeploy_tensorrt_ops.so", RTLD_NOW);
-    if (!plugin_handler) {
-      throw std::runtime_error(dlerror());
-    }
-
-    infer = nvinfer1::createInferRuntime(logger);
-    engine = infer->deserializeCudaEngine(model_data.data(), model_data.size());
-    context = engine->createExecutionContext();
-
-    const auto&& image_size = cv::Size(image_width, image_height);
-
-    const auto input_size = image_size.width * image_size.height * 3 * max_num_people;
-    CUDA_SAFE_CALL(cudaMalloc(&input_data, input_size * sizeof(float)));
-
-    const auto simcc_x_size = image_size.width * 2 * num_joints * max_num_people;
-    CUDA_SAFE_CALL(cudaMalloc(&simcc_x_data, simcc_x_size * sizeof(float)));
-
-    const auto simcc_y_size = image_size.height * 2 * num_joints * max_num_people;
-    CUDA_SAFE_CALL(cudaMalloc(&simcc_y_data, simcc_y_size * sizeof(float)));
-
-    CUDA_SAFE_CALL(cudaMalloc(&input_image_data,
-                              max_input_image_width * max_input_image_height * 3 * max_num_people));
-
-    CUDA_SAFE_CALL(cudaStreamCreate(&stream));
-  }
-
-  ~dnn_inference_pose_trt() {
-    delete context;
-    delete engine;
-    delete infer;
-
-    dlclose(plugin_handler);
-
-    CUDA_SAFE_CALL(cudaStreamDestroy(stream));
-
-    CUDA_SAFE_CALL(cudaFree(input_data));
-    CUDA_SAFE_CALL(cudaFree(input_image_data));
-    CUDA_SAFE_CALL(cudaFree(simcc_x_data));
-    CUDA_SAFE_CALL(cudaFree(simcc_y_data));
-  }
-
-  void process(const std::vector<cv::Mat>& images,
-               const std::vector<std::vector<cv::Rect2f>>& rects,
-               std::vector<std::vector<roi_data>>& rois) {
-    const auto&& image_size = cv::Size(image_width, image_height);
-
-    rois.resize(images.size());
-
-    size_t k = 0;
-
-    for (size_t i = 0; i < images.size(); i++) {
-      if (k >= max_num_people) {
-        spdlog::error("Batch size is too large");
-        break;
-      }
-
-      const auto& data = images.at(i);
-
-      rois.at(i).resize(rects.at(i).size());
-
-      const auto input_image_width = data.size().width;
-      const auto input_image_height = data.size().height;
-
-      assert(input_image_width <= max_input_image_width);
-      assert(input_image_height <= max_input_image_height);
-
-      CUDA_SAFE_CALL(cudaMemcpy2D(input_image_data + i * input_image_width * 3 * input_image_height,
-                                  input_image_width * 3, data.data, data.step, data.cols * 3,
-                                  data.rows, cudaMemcpyHostToDevice));
-
-      for (size_t j = 0; j < rects.at(i).size(); j++, k++) {
-        if (k >= max_num_people) {
-          spdlog::error("Batch size is too large");
-          break;
-        }
-        const auto& rect = rects.at(i).at(j);
-
-        const auto get_scale = [](const cv::Size2f& image_size, const cv::Size2f& resized_size) {
-          float w_pad, h_pad;
-          if (image_size.width / resized_size.width < image_size.height / resized_size.height) {
-            w_pad = image_size.height / resized_size.height * resized_size.width;
-            h_pad = image_size.height;
-          } else {
-            w_pad = image_size.width;
-            h_pad = image_size.width / resized_size.width * resized_size.height;
-          }
-
-          return cv::Size2f(w_pad * 1.2 / 200.0, h_pad * 1.2 / 200.0);
-        };
-
-        const auto scale = get_scale(rect.size(), image_size);
-        const auto center =
-            cv::Point2f(rect.x + rect.size().width / 2.0, rect.y + rect.size().height / 2.0);
-        const auto rotation = 0.0;
-
-        const roi_data roi = {{scale.width, scale.height}, rotation, {center.x, center.y}};
-        rois.at(i).at(j) = roi;
-
-        const auto trans = get_transform(center, scale, image_size);
-
-        const std::array<float, 3> mean = {0.485, 0.456, 0.406};
-        const std::array<float, 3> std = {0.229, 0.224, 0.225};
-
-        preprocess_cuda(input_image_data + i * input_image_width * 3 * input_image_height,
-                        input_image_width, input_image_height, input_image_width * 3,
-                        input_data + k * image_width * image_height * 3, image_size.width,
-                        image_size.height, image_size.width, trans, mean, std);
-      }
-    }
-
-    CUDA_SAFE_CALL(cudaDeviceSynchronize());
-
-    inference(k);
-  }
-
-  void inference(size_t num_batch) {
-    for (size_t k = 0; k < num_batch; k += max_batch_size) {
-      const auto num_input_outputs = engine->getNbIOTensors();
-      for (int i = 0; i < num_input_outputs; i++) {
-        const auto name = engine->getIOTensorName(i);
-        const auto tensor = engine->getTensorShape(name);
-
-        if (engine->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT) {
-          nvinfer1::Dims4 input_dims = {tensor.d[0], tensor.d[1], tensor.d[2], tensor.d[3]};
-
-          if (std::string(name) == "input") {
-            input_dims.d[0] = std::min(num_batch - k, max_batch_size);
-            input_dims.d[2] = image_height;
-            input_dims.d[3] = image_width;
-          }
-
-          context->setInputShape(name, input_dims);
-        }
-      }
-
-      if (context->inferShapes(0, nullptr) != 0) {
-        spdlog::error("Failed to infer shapes");
-      }
-
-      if (!context->allInputDimensionsSpecified()) {
-        spdlog::error("Failed to specify all input dimensions");
-      }
-
-      std::unordered_map<std::string, void*> buffers;
-      buffers["input"] = input_data + k * image_width * image_height * 3;
-      buffers["simcc_x"] = simcc_x_data + k * image_width * 2 * num_joints;
-      buffers["simcc_y"] = simcc_y_data + k * image_height * 2 * num_joints;
-
-      for (const auto& [name, buffer] : buffers) {
-        if (!context->setTensorAddress(name.c_str(), buffer)) {
-          spdlog::error("Failed to set tensor address");
-        }
-      }
-
-      if (!context->enqueueV3(stream)) {
-        spdlog::error("Failed to enqueue");
-      }
-    }
-
-    CUDA_SAFE_CALL(cudaStreamSynchronize(stream));
-  }
-
-  void copy_simcc_x_to_cpu(float* simcc_x, size_t i) const {
-    if (i >= max_num_people) {
-      spdlog::error("Batch size is too large");
-      return;
-    }
-    CUDA_SAFE_CALL(cudaMemcpy(simcc_x, simcc_x_data + i * image_width * 2 * num_joints,
-                              image_width * 2 * num_joints * sizeof(float),
-                              cudaMemcpyDeviceToHost));
-  }
-
-  void copy_simcc_y_to_cpu(float* simcc_y, size_t i) const {
-    if (i >= max_num_people) {
-      spdlog::error("Batch size is too large");
-      return;
-    }
-    CUDA_SAFE_CALL(cudaMemcpy(simcc_y, simcc_y_data + i * image_height * 2 * num_joints,
-                              image_height * 2 * num_joints * sizeof(float),
-                              cudaMemcpyDeviceToHost));
-  }
-};
-
-class dnn_inference_det {
-  std::vector<uint8_t> model_data;
-
-  Ort::Env env{ORT_LOGGING_LEVEL_WARNING};
-  Ort::Session session;
-  Ort::IoBinding io_binding;
-  Ort::MemoryInfo info_cuda{"Cuda", OrtDeviceAllocator, 0, OrtMemTypeDefault};
-
-  float* input_data = nullptr;
-  float* dets_data = nullptr;
-  int64_t* labels_data = nullptr;
-
-  std::vector<std::string> input_node_names;
-  std::vector<std::string> output_node_names;
-
-  std::unordered_map<std::string, std::vector<int64_t>> input_node_dims;
-  std::unordered_map<std::string, std::vector<int64_t>> output_node_dims;
-
-  uint8_t* input_image_data = nullptr;
-
- public:
-  static const int max_input_image_width = 1920;
-  static const int max_input_image_height = 1080;
-
-  static const int image_width = 640;
-  static const int image_height = 640;
-
-  static constexpr auto num_people = 100;
-
-  dnn_inference_det(const std::vector<uint8_t>& model_data)
-      : session(nullptr), io_binding(nullptr) {
-    // Create session
-    Ort::SessionOptions session_options;
-    session_options.SetIntraOpNumThreads(4);
-    session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
-
-    try {
-      OrtCUDAProviderOptions cuda_options{};
-
-      cuda_options.device_id = 0;
-      cuda_options.arena_extend_strategy = 1;
-      cuda_options.gpu_mem_limit = 2ULL * 1024 * 1024 * 1024;
-      cuda_options.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchExhaustive;
-      cuda_options.do_copy_in_default_stream = 1;
-
-      session_options.AppendExecutionProvider_CUDA(cuda_options);
-    } catch (const Ort::Exception& e) {
-      spdlog::info(e.what());
-    }
-
-    Ort::ThrowOnError(OrtSessionOptionsAppendExecutionProvider_CPU(session_options, 0));
-
-    session = Ort::Session(env, model_data.data(), model_data.size(), session_options);
-    io_binding = Ort::IoBinding(session);
-
-    Ort::AllocatorWithDefaultOptions allocator;
-
-    // Iterate over all input nodes
-    const size_t num_input_nodes = session.GetInputCount();
-    for (size_t i = 0; i < num_input_nodes; i++) {
-      const auto input_name = session.GetInputNameAllocated(i, allocator);
-      input_node_names.push_back(input_name.get());
-
-      const auto type_info = session.GetInputTypeInfo(i);
-      const auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
-      const auto input_shape = tensor_info.GetShape();
-      input_node_dims[input_name.get()] = input_shape;
-    }
-
-    // Iterate over all output nodes
-    const size_t num_output_nodes = session.GetOutputCount();
-    for (size_t i = 0; i < num_output_nodes; i++) {
-      const auto output_name = session.GetOutputNameAllocated(i, allocator);
-      output_node_names.push_back(output_name.get());
-
-      const auto type_info = session.GetOutputTypeInfo(i);
-      const auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
-      const auto output_shape = tensor_info.GetShape();
-      output_node_dims[output_name.get()] = output_shape;
-    }
-    assert(input_node_names.size() == 1);
-    assert(input_node_names[0] == "input");
-
-    assert(output_node_names.size() == 2);
-    assert(output_node_names[0] == "dets");
-    assert(output_node_names[1] == "labels");
-
-    const auto&& image_size = cv::Size(image_width, image_height);
-
-    const auto input_size = image_size.width * image_size.height * 3;
-    CUDA_SAFE_CALL(cudaMalloc(&input_data, input_size * sizeof(float)));
-
-    const auto dets_size = num_people * 5;
-    CUDA_SAFE_CALL(cudaMalloc(&dets_data, dets_size * sizeof(float)));
-
-    const auto labels_size = num_people;
-    CUDA_SAFE_CALL(cudaMalloc(&labels_data, labels_size * sizeof(int64_t)));
-
-    CUDA_SAFE_CALL(
-        cudaMalloc(&input_image_data, max_input_image_width * max_input_image_height * 3));
-  }
-
-  ~dnn_inference_det() {
-    CUDA_SAFE_CALL(cudaFree(input_data));
-    CUDA_SAFE_CALL(cudaFree(input_image_data));
-    CUDA_SAFE_CALL(cudaFree(dets_data));
-    CUDA_SAFE_CALL(cudaFree(labels_data));
-  }
-
-  void process(const cv::Mat& image, roi_data& roi) {
-    const auto&& image_size = cv::Size(image_width, image_height);
-
-    {
-      const auto& data = image;
-
-      const auto get_scale = [](const cv::Size2f& image_size, const cv::Size2f& resized_size) {
-        float w_pad, h_pad;
-        if (image_size.width / resized_size.width < image_size.height / resized_size.height) {
-          w_pad = image_size.height / resized_size.height * resized_size.width;
-          h_pad = image_size.height;
-        } else {
-          w_pad = image_size.width;
-          h_pad = image_size.width / resized_size.width * resized_size.height;
-        }
-
-        return cv::Size2f(w_pad / 200.0, h_pad / 200.0);
-      };
-
-      const auto input_image_width = data.size().width;
-      const auto input_image_height = data.size().height;
-
-      assert(input_image_width <= max_input_image_width);
-      assert(input_image_height <= max_input_image_height);
-
-      const auto scale = get_scale(data.size(), image_size);
-      const auto center = cv::Point2f(data.size().width / 2.0, data.size().height / 2.0);
-      const auto rotation = 0.0;
-
-      roi = {{scale.width, scale.height}, rotation, {center.x, center.y}};
-
-      const std::array<float, 3> mean = {0.485, 0.456, 0.406};
-      const std::array<float, 3> std = {0.229, 0.224, 0.225};
-
-      CUDA_SAFE_CALL(cudaMemcpy2D(input_image_data, input_image_width * 3, data.data, data.step,
-                                  data.cols * 3, data.rows, cudaMemcpyHostToDevice));
-
-      preprocess_cuda(input_image_data, input_image_width, input_image_height,
-                      input_image_width * 3, input_data, image_size.width, image_size.height,
-                      image_size.width, mean, std);
-    }
-
-    CUDA_SAFE_CALL(cudaDeviceSynchronize());
-
-    inference();
-  }
-
-  void inference() {
-    assert(input_node_names.size() == 1);
-    assert(input_node_names[0] == "input");
-
-    assert(output_node_names.size() == 2);
-    assert(output_node_names[0] == "dets");
-    assert(output_node_names[1] == "labels");
-
-    std::vector<const char*> input_node_names;
-    { input_node_names.push_back(this->input_node_names[0].c_str()); }
-
-    std::vector<const char*> output_node_names;
-    {
-      output_node_names.push_back(this->output_node_names[0].c_str());
-      output_node_names.push_back(this->output_node_names[1].c_str());
-    }
-
-    io_binding.ClearBoundInputs();
-    io_binding.ClearBoundOutputs();
-
-    std::vector<Ort::Value> input_tensors;
-    {
-      auto dims = input_node_dims.at(input_node_names[0]);
-
-      const auto input_size =
-          std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
-      Ort::Value input_tensor = Ort::Value::CreateTensor<float>(info_cuda, input_data, input_size,
-                                                                dims.data(), dims.size());
-
-      io_binding.BindInput(input_node_names[0], input_tensor);
-
-      input_tensors.emplace_back(std::move(input_tensor));
-    }
-
-    { io_binding.BindOutput(output_node_names[0], info_cuda); }
-
-    { io_binding.BindOutput(output_node_names[1], info_cuda); }
-
-    io_binding.SynchronizeInputs();
-
-    session.Run(Ort::RunOptions{nullptr}, io_binding);
-
-    io_binding.SynchronizeOutputs();
-
-    const auto output_tensors = io_binding.GetOutputValues();
-
-    CUDA_SAFE_CALL(cudaMemset(dets_data, 0, 5 * num_people * sizeof(float)));
-    CUDA_SAFE_CALL(cudaMemset(labels_data, 0, num_people * sizeof(int64_t)));
-
-    CUDA_SAFE_CALL(cudaMemcpy(
-        dets_data, output_tensors[0].GetTensorData<float>(),
-        5 *
-            std::min(static_cast<int>(output_tensors[0].GetTensorTypeAndShapeInfo().GetShape()[1]),
-                     num_people) *
-            sizeof(float),
-        cudaMemcpyDeviceToDevice));
-    CUDA_SAFE_CALL(cudaMemcpy(
-        labels_data, output_tensors[1].GetTensorData<int64_t>(),
-        std::min(static_cast<int>(output_tensors[1].GetTensorTypeAndShapeInfo().GetShape()[1]),
-                 num_people) *
-            sizeof(int64_t),
-        cudaMemcpyDeviceToDevice));
-  }
-
-  void copy_labels_to_cpu(int64_t* labels) const {
-    CUDA_SAFE_CALL(
-        cudaMemcpy(labels, labels_data, num_people * sizeof(int64_t), cudaMemcpyDeviceToHost));
-  }
-
-  void copy_dets_to_cpu(float* dets) const {
-    CUDA_SAFE_CALL(
-        cudaMemcpy(dets, dets_data, 5 * num_people * sizeof(float), cudaMemcpyDeviceToHost));
-  }
-
-  const int64_t* get_labels() const { return labels_data; }
-
-  const float* get_dets() const { return dets_data; }
-};
-
-class dnn_inference_det_trt {
-  std::vector<uint8_t> model_data;
-
-  void* plugin_handler;
-  Logger logger;
-  nvinfer1::IRuntime* infer;
-  nvinfer1::ICudaEngine* engine;
-  nvinfer1::IExecutionContext* context;
-
-  cudaStream_t stream;
-
-  float* input_data = nullptr;
-  float* dets_data = nullptr;
-  int64_t* labels_data = nullptr;
-
-  uint8_t* input_image_data = nullptr;
-
- public:
-  static const int max_input_image_width = 1920;
-  static const int max_input_image_height = 1080;
-
-  static const int image_width = 640;
-  static const int image_height = 640;
-
-  static constexpr auto num_people = 100;
-
-  dnn_inference_det_trt(const std::vector<uint8_t>& model_data, size_t max_views) {
-    plugin_handler = dlopen("../models/mvpose/libmmdeploy_tensorrt_ops.so", RTLD_NOW);
-    if (!plugin_handler) {
-      throw std::runtime_error(dlerror());
-    }
-
-    infer = nvinfer1::createInferRuntime(logger);
-    engine = infer->deserializeCudaEngine(model_data.data(), model_data.size());
-    context = engine->createExecutionContext();
-
-    const auto&& image_size = cv::Size(image_width, image_height);
-
-    const auto input_size = image_size.width * image_size.height * 3 * max_views;
-    CUDA_SAFE_CALL(cudaMalloc(&input_data, input_size * sizeof(float)));
-
-    const auto dets_size = num_people * 5 * max_views;
-    CUDA_SAFE_CALL(cudaMalloc(&dets_data, dets_size * sizeof(float)));
-
-    const auto labels_size = num_people * max_views;
-    CUDA_SAFE_CALL(cudaMalloc(&labels_data, labels_size * sizeof(int64_t)));
-
-    CUDA_SAFE_CALL(cudaMalloc(&input_image_data,
-                              max_input_image_width * max_input_image_height * 3 * max_views));
-
-    std::unordered_map<std::string, void*> buffers;
-    buffers["input"] = input_data;
-    buffers["dets"] = dets_data;
-    buffers["labels"] = labels_data;
-
-    for (const auto& [name, buffer] : buffers) {
-      if (!context->setTensorAddress(name.c_str(), buffer)) {
-        spdlog::error("Failed to set tensor address");
-      }
-    }
-
-    CUDA_SAFE_CALL(cudaStreamCreate(&stream));
-  }
-
-  ~dnn_inference_det_trt() {
-    delete context;
-    delete engine;
-    delete infer;
-
-    dlclose(plugin_handler);
-
-    CUDA_SAFE_CALL(cudaStreamDestroy(stream));
-
-    CUDA_SAFE_CALL(cudaFree(input_data));
-    CUDA_SAFE_CALL(cudaFree(input_image_data));
-    CUDA_SAFE_CALL(cudaFree(dets_data));
-    CUDA_SAFE_CALL(cudaFree(labels_data));
-  }
-
-  void process(const std::vector<cv::Mat>& images, std::vector<roi_data>& rois) {
-    const auto&& image_size = cv::Size(image_width, image_height);
-
-    for (size_t i = 0; i < images.size(); i++) {
-      const auto& data = images.at(i);
-
-      const auto get_scale = [](const cv::Size2f& image_size, const cv::Size2f& resized_size) {
-        float w_pad, h_pad;
-        if (image_size.width / resized_size.width < image_size.height / resized_size.height) {
-          w_pad = image_size.height / resized_size.height * resized_size.width;
-          h_pad = image_size.height;
-        } else {
-          w_pad = image_size.width;
-          h_pad = image_size.width / resized_size.width * resized_size.height;
-        }
-
-        return cv::Size2f(w_pad / 200.0, h_pad / 200.0);
-      };
-
-      const auto input_image_width = data.size().width;
-      const auto input_image_height = data.size().height;
-
-      assert(input_image_width <= max_input_image_width);
-      assert(input_image_height <= max_input_image_height);
-
-      const auto scale = get_scale(data.size(), image_size);
-      const auto center = cv::Point2f(data.size().width / 2.0, data.size().height / 2.0);
-      const auto rotation = 0.0;
-
-      const roi_data roi = {{scale.width, scale.height}, rotation, {center.x, center.y}};
-      rois.push_back(roi);
-
-      const std::array<float, 3> mean = {0.485, 0.456, 0.406};
-      const std::array<float, 3> std = {0.229, 0.224, 0.225};
-
-      CUDA_SAFE_CALL(cudaMemcpy2D(input_image_data + i * input_image_width * 3 * input_image_height,
-                                  input_image_width * 3, data.data, data.step, data.cols * 3,
-                                  data.rows, cudaMemcpyHostToDevice));
-
-      preprocess_cuda(input_image_data + i * input_image_width * 3 * input_image_height,
-                      input_image_width, input_image_height, input_image_width * 3,
-                      input_data + i * image_width * image_height * 3, image_width, image_height,
-                      image_width, mean, std);
-    }
-
-    CUDA_SAFE_CALL(cudaDeviceSynchronize());
-
-    inference(images.size());
-  }
-
-  void inference(size_t num_views) {
-    const auto num_input_outputs = engine->getNbIOTensors();
-    for (int i = 0; i < num_input_outputs; i++) {
-      const auto name = engine->getIOTensorName(i);
-      const auto tensor = engine->getTensorShape(name);
-
-      if (engine->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT) {
-        nvinfer1::Dims4 input_dims = {tensor.d[0], tensor.d[1], tensor.d[2], tensor.d[3]};
-
-        if (std::string(name) == "input") {
-          input_dims.d[0] = num_views;
-          input_dims.d[2] = image_height;
-          input_dims.d[3] = image_width;
-        }
-
-        context->setInputShape(name, input_dims);
-      }
-    }
-
-    if (context->inferShapes(0, nullptr) != 0) {
-      spdlog::error("Failed to infer shapes");
-    }
-
-    if (!context->allInputDimensionsSpecified()) {
-      spdlog::error("Failed to specify all input dimensions");
-    }
-
-    if (!context->enqueueV3(stream)) {
-      spdlog::error("Failed to enqueue");
-    }
-
-    CUDA_SAFE_CALL(cudaStreamSynchronize(stream));
-  }
-
-  void copy_labels_to_cpu(int64_t* labels, size_t i) const {
-    CUDA_SAFE_CALL(cudaMemcpy(labels, labels_data + num_people * i, num_people * sizeof(int64_t),
-                              cudaMemcpyDeviceToHost));
-  }
-
-  void copy_dets_to_cpu(float* dets, size_t i) const {
-    CUDA_SAFE_CALL(cudaMemcpy(dets, dets_data + 5 * num_people * i, 5 * num_people * sizeof(float),
-                              cudaMemcpyDeviceToHost));
-  }
-};
-}  // namespace stargazer::mvpose
-#else
-#endif
-
-#else
-
-namespace stargazer::mvpose {
-class dnn_inference_pose {
- public:
-  static const auto num_joints = 133;
-
-  dnn_inference_pose(const std::vector<uint8_t>& model_data, size_t max_batch_size) {}
-
-  ~dnn_inference_pose() {}
-
-  void process(const cv::Mat& image, const cv::Rect2f& rect, roi_data& roi) {}
-
-  void inference() {}
-
-  void copy_simcc_x_to_cpu(float* simcc_x) const {}
-
-  void copy_simcc_y_to_cpu(float* simcc_y) const {}
-
-  const float* get_simcc_x() const { return nullptr; }
-
-  const float* get_simcc_y() const { return nullptr; }
-};
-
-class dnn_inference_pose_trt {
- public:
-  dnn_inference_pose_trt(const std::vector<uint8_t>& model_data, size_t max_num_people) {}
-
-  ~dnn_inference_pose_trt() {}
-
-  void process(const std::vector<cv::Mat>& images,
-               const std::vector<std::vector<cv::Rect2f>>& rects,
-               std::vector<std::vector<roi_data>>& rois) {}
-
-  void inference(size_t num_batch) {}
-
-  void copy_simcc_x_to_cpu(float* simcc_x, size_t i) const {}
-
-  void copy_simcc_y_to_cpu(float* simcc_y, size_t i) const {}
-};
-
-class dnn_inference_det {
- public:
-  static constexpr auto num_people = 100;
-
-  dnn_inference_det(const std::vector<uint8_t>& model_data) {}
-
-  ~dnn_inference_det() {}
-
-  void process(const cv::Mat& image, roi_data& roi) {}
-
-  void inference() {}
-
-  void copy_labels_to_cpu(int64_t* labels) const {}
-
-  void copy_dets_to_cpu(float* dets) const {}
-
-  const int64_t* get_labels() const { return nullptr; }
-
-  const float* get_dets() const { return nullptr; }
-};
-
-class dnn_inference_det_trt {
- public:
-  dnn_inference_det_trt(const std::vector<uint8_t>& model_data, size_t max_views) {}
-
-  ~dnn_inference_det_trt() {}
-
-  void process(const std::vector<cv::Mat>& images, std::vector<roi_data>& rois) {}
-
-  void inference(size_t num_views) {}
-
-  void copy_labels_to_cpu(int64_t* labels, size_t i) const {}
-
-  void copy_dets_to_cpu(float* dets, size_t i) const {}
-};
-}  // namespace stargazer::mvpose
-#endif
-
-namespace stargazer::mvpose {
-static cv::Point2f operator*(cv::Mat M, const cv::Point2f& p) {
-  cv::Mat_<double> src(3, 1);
-
-  src(0, 0) = p.x;
-  src(1, 0) = p.y;
-  src(2, 0) = 1.0;
-
-  cv::Mat_<double> dst = M * src;
-  return cv::Point2f(dst(0, 0), dst(1, 0));
+  return configured;
 }
-using pose_joints_t = std::vector<std::tuple<cv::Point2f, float>>;
 
-class mvpose_matcher {
- public:
-  float factor;
-  mvpose_matcher(float factor = 5.0f) : factor(factor) {}
-
-  static glm::mat3 calculate_fundametal_matrix(const glm::mat3& camera_mat1,
-                                               const glm::mat3& camera_mat2,
-                                               const glm::mat4& camera_pose1,
-                                               const glm::mat4& camera_pose2) {
-    const auto pose = camera_pose2 * glm::inverse(camera_pose1);
-
-    const auto R = glm::mat3(pose);
-    const auto t = glm::vec3(pose[3]);
-
-    const auto Tx = glm::mat3(0, -t[2], t[1], t[2], 0, -t[0], -t[1], t[0], 0);
-
-    const auto E = Tx * R;
-
-    const auto F = glm::inverse(glm::transpose(camera_mat2)) * E * glm::inverse(camera_mat1);
-
-    return F;
+// Undistort the 8 perimeter points (4 corners + 4 edge midpoints) of a distorted bbox so that
+// undistorted crop ROIs remain accurately centered under wide-angle barrel distortion.
+det_box_t undistort_bbox(const det_box_t& box, const camera_model_t& cam) {
+  const auto& d = cam.dist_coeffs;
+  const bool has_dist =
+      (d[0] != 0.0f || d[1] != 0.0f || d[2] != 0.0f || d[3] != 0.0f || d[4] != 0.0f);
+  if (!has_dist || cam.K(0, 0) <= 0.0 || cam.K(1, 1) <= 0.0) {
+    return box;
   }
 
-  static glm::mat3 calculate_fundametal_matrix(const stargazer::camera_t& camera1,
-                                               const stargazer::camera_t& camera2) {
-    const auto camera_mat1 = camera1.intrin.get_matrix();
-    const auto camera_mat2 = camera2.intrin.get_matrix();
+  const float mx = 0.5f * (box.left + box.right);
+  const float my = 0.5f * (box.top + box.bottom);
+  std::vector<cv::Point2f> pts = {
+      {box.left, box.top},     {mx, box.top},    {box.right, box.top},   {box.right, my},
+      {box.right, box.bottom}, {mx, box.bottom}, {box.left, box.bottom}, {box.left, my},
+  };
 
-    return calculate_fundametal_matrix(camera_mat1, camera_mat2, camera1.extrin.transform_matrix(),
-                                       camera2.extrin.transform_matrix());
+  cv::Mat K = cv::Mat::eye(3, 3, CV_64F);
+  K.at<double>(0, 0) = cam.K(0, 0);
+  K.at<double>(1, 1) = cam.K(1, 1);
+  K.at<double>(0, 2) = cam.K(0, 2);
+  K.at<double>(1, 2) = cam.K(1, 2);
+  cv::Mat dist = (cv::Mat_<double>(5, 1) << d[0], d[1], d[2], d[3], d[4]);
+
+  std::vector<cv::Point2f> undist;
+  cv::undistortPoints(pts, undist, K, dist, cv::noArray(), K);
+
+  det_box_t out = box;
+  out.left = undist[0].x;
+  out.right = undist[0].x;
+  out.top = undist[0].y;
+  out.bottom = undist[0].y;
+  for (const auto& p : undist) {
+    out.left = std::min(out.left, p.x);
+    out.right = std::max(out.right, p.x);
+    out.top = std::min(out.top, p.y);
+    out.bottom = std::max(out.bottom, p.y);
   }
+  return out;
+}
 
-  static glm::vec3 normalize_line(const glm::vec3& v) {
-    const auto c = std::sqrt(v.x * v.x + v.y * v.y);
-    return v / c;
+}  // namespace
+
+mvpose::mvpose() : mvpose(rtm_config_t{}, association_config_t{}) {}
+
+mvpose::mvpose(const rtm_config_t& config, const association_config_t& assoc_config)
+    : config_(config), assoc_config_(assoc_config) {
+  body_bias_.load(resolve_weight_path(config_.body_offsets_path, "body_offsets_mlp.bin"));
+  hand_denoise_.load(resolve_weight_path(config_.hand_denoise_path, "hand_denoise_mlp.bin"));
+}
+
+mvpose::~mvpose() = default;
+
+void mvpose::ensure_initialized() {
+  if (!initialized_) {
+    backend_ = create_rtm_inference_backend(config_);
+    initialized_ = true;
   }
-
-  static glm::vec3 compute_correspond_epiline(const glm::mat3& F, const glm::vec2& p) {
-    const auto l = F * glm::vec3(p, 1.f);
-    return normalize_line(l);
-    // return l;
-  }
-
-  static glm::vec3 compute_correspond_epiline(const stargazer::camera_t& camera1,
-                                              const stargazer::camera_t& camera2,
-                                              const glm::vec2& p) {
-    const auto F = calculate_fundametal_matrix(camera1, camera2);
-    return compute_correspond_epiline(F, p);
-  }
-
-  static float distance_sq_line_point(const glm::vec3& line, const glm::vec2& point) {
-    const auto a = line.x;
-    const auto b = line.y;
-    const auto c = line.z;
-
-    const auto num = a * point.x + b * point.y + c;
-    const auto distsq = num * num / (a * a + b * b);
-
-    return distsq;
-  }
-
-  static cv::Mat glm2cv_mat3(const glm::mat4& m) {
-    cv::Mat ret(3, 3, CV_32F);
-    for (std::size_t i = 0; i < 3; i++) {
-      for (std::size_t j = 0; j < 3; j++) {
-        ret.at<float>(i, j) = m[j][i];
-      }
-    }
-    return ret;
-  }
-
-  static glm::vec2 undistort(const glm::vec2& pt, const stargazer::camera_t& camera) {
-    auto pts = std::vector<cv::Point2f>{cv::Point2f(pt.x, pt.y)};
-    cv::Mat m = glm2cv_mat3(camera.intrin.get_matrix());
-    cv::Mat coeffs(5, 1, CV_32F);
-    for (int i = 0; i < 5; i++) {
-      coeffs.at<float>(i) = camera.intrin.coeffs[i];
-    }
-
-    std::vector<cv::Point2f> norm_pts;
-    cv::undistortPoints(pts, norm_pts, m, coeffs);
-
-    return glm::vec2(norm_pts[0].x, norm_pts[0].y);
-  }
-
-  static glm::vec2 project_undistorted(const glm::vec2& pt, const stargazer::camera_t& camera) {
-    const auto p = camera.intrin.get_matrix() * glm::vec3(pt.x, pt.y, 1.0f);
-    return glm::vec2(p.x / p.z, p.y / p.z);
-  }
-
-  template <typename T, int m, int n>
-  static inline glm::mat<m, n, float, glm::precision::highp> eigen2glm(
-      const Eigen::Matrix<T, m, n>& src) {
-    glm::mat<m, n, float, glm::precision::highp> dst;
-    for (int i = 0; i < m; ++i) {
-      for (int j = 0; j < n; ++j) {
-        dst[j][i] = src(i, j);
-      }
-    }
-    return dst;
-  }
-
-  static float projected_distance(const pose_joints_t& points1, const pose_joints_t& points2,
-                                  const Eigen::Matrix<float, 3, 3>& F) {
-    const auto num_points = 17;
-    auto result = 0.0f;
-    {
-      for (size_t i = 0; i < num_points; i++) {
-        const auto pt1 = glm::vec2(std::get<0>(points1[i]).x, std::get<0>(points1[i]).y);
-        const auto pt2 = glm::vec2(std::get<0>(points2[i]).x, std::get<0>(points2[i]).y);
-        const auto line = compute_correspond_epiline(eigen2glm(F), pt1);
-        const auto dist = std::abs(glm::dot(line, glm::vec3(pt2, 1.f)));
-        result += dist;
-      }
-    }
-    return result / num_points;
-  }
-
-  static float projected_distance(const pose_joints_t& points1, const pose_joints_t& points2,
-                                  const stargazer::camera_t& camera1,
-                                  const stargazer::camera_t& camera2) {
-    const auto num_points = 17;
-    auto result = 0.0f;
-    {
-      const auto F = calculate_fundametal_matrix(camera1, camera2);
-      for (size_t i = 0; i < num_points; i++) {
-        const auto pt1 = project_undistorted(
-            undistort(glm::vec2(std::get<0>(points1[i]).x, std::get<0>(points1[i]).y), camera1),
-            camera1);
-        const auto pt2 = project_undistorted(
-            undistort(glm::vec2(std::get<0>(points2[i]).x, std::get<0>(points2[i]).y), camera2),
-            camera2);
-        const auto line = compute_correspond_epiline(F, pt1);
-        const auto dist = distance_sq_line_point(line, pt2);
-        result += dist;
-      }
-    }
-    {
-      const auto F = calculate_fundametal_matrix(camera2, camera1);
-      for (size_t i = 0; i < num_points; i++) {
-        const auto pt1 = project_undistorted(
-            undistort(glm::vec2(std::get<0>(points1[i]).x, std::get<0>(points1[i]).y), camera1),
-            camera1);
-        const auto pt2 = project_undistorted(
-            undistort(glm::vec2(std::get<0>(points2[i]).x, std::get<0>(points2[i]).y), camera2),
-            camera2);
-        const auto line = compute_correspond_epiline(F, pt2);
-        const auto dist = distance_sq_line_point(line, pt1);
-        result += dist;
-      }
-    }
-    return result / (num_points * 2);
-  }
-
-  static Eigen::MatrixXf compute_geometry_affinity(
-      const std::vector<pose_joints_t>& points_set, const std::vector<size_t>& dim_group,
-      const std::vector<std::vector<Eigen::Matrix<float, 3, 3>>>& cameras_list, float factor) {
-    const auto M = points_set.size();
-    Eigen::MatrixXf dist = Eigen::MatrixXf::Ones(M, M) * (factor * factor);
-    dist.diagonal() = Eigen::VectorXf::Zero(M);
-
-    for (size_t i = 0; i < dim_group.size() - 1; i++) {
-      if (dim_group[i] == dim_group[i + 1]) {
-        continue;
-      }
-      for (size_t j = i + 1; j < dim_group.size() - 1; j++) {
-        if (dim_group[j] == dim_group[j + 1]) {
-          continue;
-        }
-
-        for (size_t m = dim_group[i]; m < dim_group[i + 1]; m++) {
-          for (size_t n = dim_group[j]; n < dim_group[j + 1]; n++) {
-            const auto d1 = projected_distance(points_set[m], points_set[n], cameras_list[i][j]);
-            const auto d2 = projected_distance(points_set[n], points_set[m], cameras_list[j][i]);
-            dist(n, m) = dist(m, n) = (d1 + d2) / 2;
-          }
-        }
-      }
-    }
-
-    const auto calc_std_dev = [](const auto& value) {
-      return std::sqrt((value.array() - value.array().mean()).square().sum() /
-                       (value.array().size() - 1));
-    };
-
-    {
-      const auto std_dev = calc_std_dev(dist);
-      if (std_dev < factor) {
-        for (size_t i = 0; i < M; i++) {
-          dist(i, i) = dist.array().mean();
-        }
-      }
-    }
-
-    Eigen::MatrixXf affinity_matrix =
-        -(dist.array() - dist.array().mean()) / (calc_std_dev(dist) + 1e-12);
-    affinity_matrix = 1 / (1 + (-factor * affinity_matrix.array()).exp());
-
-    return affinity_matrix;
-  }
-
-  static Eigen::MatrixXf compute_geometry_affinity(
-      const std::vector<pose_joints_t>& points_set, const std::vector<size_t>& dim_group,
-      const std::vector<stargazer::camera_t>& cameras_list, float factor) {
-    const auto M = points_set.size();
-    Eigen::MatrixXf dist = Eigen::MatrixXf::Ones(M, M) * (factor * factor);
-    dist.diagonal() = Eigen::VectorXf::Zero(M);
-
-    for (size_t i = 0; i < dim_group.size() - 1; i++) {
-      if (dim_group[i] == dim_group[i + 1]) {
-        continue;
-      }
-      for (size_t j = i + 1; j < dim_group.size() - 1; j++) {
-        if (dim_group[j] == dim_group[j + 1]) {
-          continue;
-        }
-
-        for (size_t m = dim_group[i]; m < dim_group[i + 1]; m++) {
-          for (size_t n = dim_group[j]; n < dim_group[j + 1]; n++) {
-            const auto d =
-                projected_distance(points_set[m], points_set[n], cameras_list[i], cameras_list[j]);
-            dist(m, n) = d;
-            dist(n, m) = d;
-          }
-        }
-      }
-    }
-
-    const auto calc_std_dev = [](const auto& value) {
-      return std::sqrt((value.array() - value.array().mean()).square().sum() /
-                       (value.array().size() - 1));
-    };
-
-    {
-      const auto std_dev = calc_std_dev(dist);
-      if (std_dev < factor) {
-        for (size_t i = 0; i < M; i++) {
-          dist(i, i) = dist.array().mean();
-        }
-      }
-    }
-
-    Eigen::MatrixXf affinity_matrix =
-        -(dist.array() - dist.array().mean()) / (calc_std_dev(dist) + 1e-12);
-    affinity_matrix = 1 / (1 + (-factor * affinity_matrix.array()).exp());
-
-    return affinity_matrix;
-  }
-
-  static Eigen::MatrixXi transform_closure(const Eigen::MatrixXi& X_binary) {
-    // Convert binary relation matrix to permutation matrix.
-    Eigen::MatrixXi temp = Eigen::MatrixXi::Zero(X_binary.rows(), X_binary.cols());
-    const int N = X_binary.rows();
-    for (int k = 0; k < N; k++) {
-      for (int i = 0; i < N; i++) {
-        for (int j = 0; j < N; j++) {
-          temp(i, j) = X_binary(i, j) | (X_binary(i, k) & X_binary(k, j));
-        }
-      }
-    }
-    Eigen::VectorXi vis = Eigen::VectorXi::Zero(N);
-    Eigen::MatrixXi match = Eigen::MatrixXi::Zero(X_binary.rows(), X_binary.cols());
-    for (int i = 0; i < N; i++) {
-      if (vis(i)) {
-        continue;
-      }
-      for (int j = 0; j < N; j++) {
-        if (temp(i, j)) {
-          vis(j) = 1;
-          match(j, i) = 1;
-        }
-      }
-    }
-    return match;
-  }
-
-  /*
-      Wang, Qianqian, Xiaowei Zhou, and Kostas Daniilidis. "Multi-Image Semantic
-      Matching by Mining Consistent Features." arXiv preprint arXiv:1711.07641(2017).
-  */
-
-  static Eigen::VectorXf proj2pav(Eigen::VectorXf y) {
-    y = y.array().max(0.0f);
-    Eigen::VectorXf x = Eigen::VectorXf::Zero(y.size());
-    if (y.array().sum() < 1) {
-      x.array() += y.array();
-    } else {
-      Eigen::VectorXf u = y;
-      std::sort(u.begin(), u.end(), std::greater{});
-
-      Eigen::VectorXf sv = Eigen::VectorXf::Zero(y.size());
-      std::partial_sum(u.begin(), u.end(), sv.begin());
-
-      int rho = -1;
-      for (int i = 0; i < y.size(); i++) {
-        if (u(i) > (sv(i) - 1) / (i + 1)) {
-          rho = i;
-        }
-      }
-      assert(rho >= 0);
-      const auto theta = std::max(0.0f, (sv(rho) - 1) / (rho + 1));
-      x.array() += (y.array() - theta).max(0.0f);
-    }
-    return x;
-  }
-
-  static Eigen::MatrixXf project_row(Eigen::MatrixXf X) {
-    for (int i = 0; i < X.rows(); i++) {
-      X.row(i) = proj2pav(X.row(i));
-    }
-    return X;
-  }
-  static Eigen::MatrixXf project_col(Eigen::MatrixXf X) {
-    for (int j = 0; j < X.cols(); j++) {
-      X.col(j) = proj2pav(X.col(j));
-    }
-    return X;
-  }
-
-  static Eigen::MatrixXf proj2dpam(const Eigen::MatrixXf& Y, const float tol = 1e-4f) {
-    Eigen::MatrixXf X0 = Y;
-    Eigen::MatrixXf X = Y;
-    Eigen::MatrixXf I2 = Eigen::MatrixXf::Zero(Y.rows(), Y.cols());
-
-    for (size_t iter = 0; iter < 10; iter++) {
-      Eigen::MatrixXf X1 = project_row(X0.array() + I2.array());
-      Eigen::MatrixXf I1 = X1.array() - (X0.array() + I2.array());
-      Eigen::MatrixXf X2 = project_col(X0.array() + I1.array());
-      I2 = X2.array() - (X0.array() + I1.array());
-
-      const auto change = (X2.array() - X.array()).abs().mean();
-      X = X2;
-      if (change < tol) {
-        return X;
-      }
-    }
-    return X;
-  }
-
-  static Eigen::MatrixXi solve_svt(Eigen::MatrixXf affinity_matrix,
-                                   const std::vector<size_t>& dim_group) {
-    const bool dual_stochastic = true;
-    const int N = affinity_matrix.rows();
-    const int max_iter = 500;
-    const float alpha = 0.1f;
-    const float lambda = 50.0f;
-    const float tol = 5e-4f;
-    const int p_select = 1;
-    float mu = 64.0f;
-
-    affinity_matrix.diagonal() = Eigen::VectorXf::Zero(N);
-    affinity_matrix = (affinity_matrix.array() + affinity_matrix.transpose().array()) / 2;
-
-    Eigen::MatrixXf X = affinity_matrix;
-    Eigen::MatrixXf Y = Eigen::MatrixXf::Zero(affinity_matrix.rows(), affinity_matrix.cols());
-    Eigen::MatrixXf W = alpha - affinity_matrix.array();
-
-    for (int iter = 0; iter < max_iter; iter++) {
-      Eigen::MatrixXf X0 = X;
-
-      // Update Q with SVT
-      Eigen::JacobiSVD<Eigen::MatrixXf> svd(1.0f / mu * Y.array() + X.array(),
-                                            Eigen::ComputeFullU | Eigen::ComputeFullV);
-
-      Eigen::VectorXf diagS = svd.singularValues().array() - static_cast<float>(lambda) / mu;
-      diagS = diagS.array().max(0.0f);
-      const Eigen::MatrixXf Q = svd.matrixU() * diagS.asDiagonal() * svd.matrixV().transpose();
-
-      // Update X
-      X = Q.array() - (W.array() + Y.array()) / mu;
-
-      // Project X
-      for (size_t i = 0; i < dim_group.size() - 1; i++) {
-        X.block(dim_group[i], dim_group[i], dim_group[i + 1] - dim_group[i],
-                dim_group[i + 1] - dim_group[i])
-            .array() = 0;
-      }
-      if (p_select == 1) {
-        X.diagonal() = Eigen::VectorXf::Ones(N);
-      }
-      X = X.array().max(0.0f).min(1.0f);
-
-      if (dual_stochastic) {
-        // Projection for double stochastic constraint
-        for (size_t i = 0; i < dim_group.size() - 1; i++) {
-          const auto row_begin = dim_group[i];
-          const auto row_end = dim_group[i + 1];
-          for (size_t j = 0; j < dim_group.size() - 1; j++) {
-            const auto col_begin = dim_group[j];
-            const auto col_end = dim_group[j + 1];
-
-            if (row_end > row_begin && col_end > col_begin) {
-              X.block(row_begin, col_begin, row_end - row_begin, col_end - col_begin).array() =
-                  proj2dpam(X.block(row_begin, col_begin, row_end - row_begin, col_end - col_begin),
-                            1e-2);
-            }
-          }
-        }
-      }
-
-      X = (X.array() + X.transpose().array()) / 2;
-
-      // Update Y
-      Y = Y.array() + mu * (X.array() - Q.array());
-
-      // Test if convergence
-      const auto p_res = (X.array() - Q.array()).matrix().norm() / N;
-      const auto d_res = mu * (X.array() - X0.array()).matrix().norm() / N;
-
-      if (p_res < tol && d_res < tol) {
-        break;
-      }
-
-      if (p_res > 10 * d_res) {
-        mu = 2 * mu;
-      } else if (d_res > 10 * p_res) {
-        mu = mu / 2;
-      }
-    }
-
-    X = (X.array() + X.transpose().array()) / 2;
-
-    const auto match = transform_closure(
-        X.array().unaryExpr([](float p) { return p > 0.5f; }).template cast<int>());
-    return match;
-  }
-
-  using pose_id_t = std::pair<size_t, size_t>;
-
-  std::vector<std::vector<pose_id_t>> compute_matches(
-      const std::vector<std::vector<pose_joints_t>>& pose_joints_list,
-      const std::vector<stargazer::camera_t>& cameras_list) {
-    std::vector<pose_joints_t> points_set;
-    std::vector<size_t> dim_group;
-    for (const auto& persons : pose_joints_list) {
-      dim_group.push_back(points_set.size());
-      for (const auto& pose_joints : persons) {
-        points_set.push_back(pose_joints);
-      }
-    }
-    dim_group.push_back(points_set.size());
-
-    if (points_set.empty()) {
-      return {};
-    }
-
-    const auto affinity_matrix =
-        compute_geometry_affinity(points_set, dim_group, cameras_list, factor);
-    const auto match_matrix = solve_svt(affinity_matrix, dim_group);
-
-    const int num_camera_min = 2;
-
-    std::vector<std::vector<pose_id_t>> matched_list;
-    for (int j = 0; j < match_matrix.cols(); j++) {
-      if (match_matrix.col(j).array().sum() >= num_camera_min) {
-        std::vector<pose_id_t> matched;
-        for (size_t k = 0; k < dim_group.size() - 1; k++) {
-          for (size_t i = dim_group[k]; i < dim_group[k + 1]; i++) {
-            if (match_matrix(i, j) > 0) {
-              matched.push_back(std::make_pair(k, i - dim_group[k]));
-            }
-          }
-        }
-        matched_list.push_back(matched);
-      }
-    }
-
-    return matched_list;
-  }
-};
-
-static glm::vec3 triangulate(const std::vector<glm::vec2>& points,
-                             const std::vector<stargazer::camera_t>& cameras) {
-  assert(points.size() == cameras.size());
-
-  const auto nviews = points.size();
-  cv::Mat_<double> design = cv::Mat_<double>::zeros(3 * nviews, 4 + nviews);
-  for (size_t i = 0; i < nviews; ++i) {
-    cv::Mat camera_mat;
-    cv::Mat dist_coeffs;
-    get_cv_intrinsic(cameras[i].intrin, camera_mat, dist_coeffs);
-
-    std::vector<cv::Point2d> pt = {cv::Point2d(points[i].x, points[i].y)};
-    std::vector<cv::Point2d> undistort_pt;
-    cv::undistortPoints(pt, undistort_pt, camera_mat, dist_coeffs);
-
-    const auto& proj = cameras[i].extrin.transform_matrix();
-
-    for (size_t m = 0; m < 3; ++m) {
-      for (size_t n = 0; n < 4; ++n) {
-        design(3 * i + m, n) = -proj[n][m];
-      }
-    }
-    design(3 * i + 0, 4 + i) = undistort_pt[0].x;
-    design(3 * i + 1, 4 + i) = undistort_pt[0].y;
-    design(3 * i + 2, 4 + i) = 1.0;
-  }
-
-  cv::Mat x_and_alphas;
-  cv::SVD::solveZ(design, x_and_alphas);
-
-  const glm::vec3 point3d(x_and_alphas.at<double>(0, 0) / x_and_alphas.at<double>(0, 3),
-                          x_and_alphas.at<double>(0, 1) / x_and_alphas.at<double>(0, 3),
-                          x_and_alphas.at<double>(0, 2) / x_and_alphas.at<double>(0, 3));
-
-  return point3d;
 }
 
 std::vector<glm::vec3> mvpose::inference(const std::vector<cv::Mat>& images_list,
                                          const std::vector<stargazer::camera_t>& cameras_list) {
-  const auto result = inference_with_matches(images_list, cameras_list);
-  return result.points3d;
+  return inference_with_matches(images_list, cameras_list).points3d;
 }
 
 mvpose_inference_result mvpose::inference_with_matches(
     const std::vector<cv::Mat>& images_list, const std::vector<stargazer::camera_t>& cameras_list) {
   mvpose_inference_result result;
-  result.num_joints = dnn_inference_pose::num_joints;
+  result.num_joints = kNumActiveKeypoints;
 
-  std::vector<std::vector<cv::Rect2f>> rects(images_list.size());
-  std::vector<std::vector<float>> rect_scores(images_list.size());
+  const size_t num_views = images_list.size();
+  if (num_views == 0 || cameras_list.size() != num_views) {
+    return result;
+  }
 
-  {
-    std::vector<roi_data> rois;
-    inference_det->process(images_list, rois);
+  ensure_initialized();
 
-    for (size_t i = 0; i < images_list.size(); i++) {
-      const auto roi = rois.at(i);
-      const auto num_people = dnn_inference_det::num_people;
+  std::vector<camera_model_t> cam_models(num_views);
+  for (size_t v = 0; v < num_views; ++v) {
+    camera_t cam = cameras_list[v];
+    if (cam.width == 0 && !images_list[v].empty()) {
+      cam.width = static_cast<uint32_t>(images_list[v].cols);
+    }
+    if (cam.height == 0 && !images_list[v].empty()) {
+      cam.height = static_cast<uint32_t>(images_list[v].rows);
+    }
+    cam_models[v] = camera_model_t::from_camera_t(cam);
+  }
 
-      std::vector<float> dets(5 * num_people);
-      std::vector<int64_t> labels(num_people);
+  // Stage 1: Per-view RTMDet-M detection on raw BGR frames.
+  const auto raw_boxes = backend_->detect(images_list);
 
-      inference_det->copy_dets_to_cpu(dets.data(), i);
-      inference_det->copy_labels_to_cpu(labels.data(), i);
+  // Stage 2: Build undistorted crop requests for every detected person across all views.
+  std::vector<pose_crop_request_t> crop_requests;
+  std::vector<std::pair<size_t, size_t>> request_meta;
+  std::vector<std::vector<det_box_t>> undist_boxes(num_views);
 
-      const auto&& resized_size = cv::Size(640, 640);
-      const auto trans = get_transform(cv::Point2f(roi.center[0], roi.center[1]),
-                                       cv::Size2f(roi.scale[0], roi.scale[1]), resized_size);
+  for (size_t v = 0; v < num_views; ++v) {
+    undist_boxes[v].reserve(raw_boxes[v].size());
+    for (size_t d = 0; d < raw_boxes[v].size(); ++d) {
+      const det_box_t ubox = config_.undistort_crops
+                                 ? undistort_bbox(raw_boxes[v][d], cam_models[v])
+                                 : raw_boxes[v][d];
+      undist_boxes[v].push_back(ubox);
 
-      cv::Mat inv_trans;
-      cv::invertAffineTransform(trans, inv_trans);
+      pose_crop_request_t req;
+      req.view_index = v;
+      compute_pose_roi(ubox.left, ubox.top, ubox.right, ubox.bottom, req.roi_cx, req.roi_cy,
+                       req.roi_scale);
+      crop_requests.push_back(req);
+      request_meta.emplace_back(v, d);
+    }
+  }
 
-      for (size_t j = 0; j < num_people; j++) {
-        if (labels[j] == 0) {
-          const auto score = dets[j * 5 + 4];
-          if (score > 0.3f) {
-            const auto bbox_left = dets[j * 5];
-            const auto bbox_top = dets[j * 5 + 1];
-            const auto bbox_right = dets[j * 5 + 2];
-            const auto bbox_bottom = dets[j * 5 + 3];
+  // Stage 3: Batched RTMPose-L inference with dual-GPU Flip TTA.
+  const auto pose_preds = backend_->predict_poses(images_list, cam_models, crop_requests);
 
-            const auto bbox_left_top = inv_trans * cv::Point2f(bbox_left, bbox_top);
-            const auto bbox_right_bottom = inv_trans * cv::Point2f(bbox_right, bbox_bottom);
+  std::vector<std::vector<view_pose2d_t>> view_detections(num_views);
+  for (size_t v = 0; v < num_views; ++v) {
+    view_detections[v].resize(raw_boxes[v].size());
+  }
+  for (size_t r = 0; r < pose_preds.size(); ++r) {
+    const auto [v, d] = request_meta[r];
+    auto& det = view_detections[v][d];
+    for (int j = 0; j < kNumCocoWholeBody; ++j) {
+      det.keypoints[j] =
+          Eigen::Vector2d(pose_preds[r].keypoints[j].x, pose_preds[r].keypoints[j].y);
+      det.scores[j] = static_cast<double>(pose_preds[r].scores[j]);
+    }
+  }
 
-            rects[i].push_back(cv::Rect2f(bbox_left_top, bbox_right_bottom));
-            rect_scores[i].push_back(score);
+  result = reconstruct_from_detections(cam_models, view_detections, undist_boxes);
+  for (size_t r = 0; r < pose_preds.size(); ++r) {
+    const auto [v, d] = request_meta[r];
+    if (v < result.views.size() && d < result.views[v].poses.size()) {
+      result.views[v].poses[d].undistorted = pose_preds[r].undistorted;
+      result.views[v].poses[d].flip_tta_body = pose_preds[r].flip_tta_body;
+    }
+  }
+  return result;
+}
+
+mvpose_inference_result mvpose::reconstruct_from_detections(
+    const std::vector<camera_model_t>& cameras,
+    const std::vector<std::vector<view_pose2d_t>>& view_detections,
+    const std::vector<std::vector<det_box_t>>& view_boxes) {
+  mvpose_inference_result result;
+  result.num_joints = kNumActiveKeypoints;
+
+  const size_t num_views = cameras.size();
+  if (num_views == 0 || view_detections.size() != num_views) {
+    return result;
+  }
+
+  // Populate per-view 2D active-65 detections (all detected people, unlinked).
+  result.views.resize(num_views);
+  for (size_t v = 0; v < num_views; ++v) {
+    result.views[v].poses.reserve(view_detections[v].size());
+    for (size_t d = 0; d < view_detections[v].size(); ++d) {
+      mvpose_pose2d pose2d;
+      if (v < view_boxes.size() && d < view_boxes[v].size()) {
+        const auto& b = view_boxes[v][d];
+        pose2d.bbox = cv::Rect2f(b.left, b.top, b.right - b.left, b.bottom - b.top);
+        pose2d.bbox_score = b.score;
+      }
+      pose2d.joints.resize(kNumActiveKeypoints);
+      pose2d.scores.resize(kNumActiveKeypoints);
+      for (int a = 0; a < kNumActiveKeypoints; ++a) {
+        const int wb = kActiveKeypointIndices[a];
+        pose2d.joints[a] = cv::Point2f(static_cast<float>(view_detections[v][d].keypoints[wb].x()),
+                                       static_cast<float>(view_detections[v][d].keypoints[wb].y()));
+        pose2d.scores[a] = static_cast<float>(view_detections[v][d].scores[wb]);
+      }
+      pose2d.undistorted = config_.undistort_crops;
+      pose2d.flip_tta_body = config_.flip_tta;
+      result.views[v].poses.push_back(std::move(pose2d));
+    }
+  }
+
+  if (num_views < 2) {
+    return result;
+  }
+
+  // Stage 4: Stateless single-frame multi-view association (pelvis-ray voting + Hungarian).
+  const auto associated = associate_single_frame(cameras, view_detections, assoc_config_);
+  const double nan_val = std::numeric_limits<double>::quiet_NaN();
+
+  for (const auto& assoc : associated) {
+    person_primitive_data_t person;
+    person.pelvis_center = assoc.pelvis_center.cast<float>();
+
+    mvpose_match_t match;
+
+    // Gather per-view 12 body and 53 extra observations for this candidate person.
+    std::vector<std::vector<Eigen::Vector2d>> body_uv(
+        num_views,
+        std::vector<Eigen::Vector2d>(kNumBodyJoints, Eigen::Vector2d::Constant(nan_val)));
+    std::vector<std::vector<double>> body_scores(num_views,
+                                                 std::vector<double>(kNumBodyJoints, 0.0));
+    std::vector<std::vector<Eigen::Vector2d>> extra_uv(
+        num_views,
+        std::vector<Eigen::Vector2d>(kNumExtraJoints, Eigen::Vector2d::Constant(nan_val)));
+    std::vector<std::vector<double>> extra_scores(num_views,
+                                                  std::vector<double>(kNumExtraJoints, 0.0));
+
+    for (size_t v = 0; v < num_views; ++v) {
+      const int det_id = assoc.view_detection_ids[v];
+      if (det_id < 0 || static_cast<size_t>(det_id) >= view_detections[v].size()) {
+        continue;
+      }
+      match.emplace_back(v, static_cast<size_t>(det_id));
+      const auto& det = view_detections[v][det_id];
+      for (int j = 0; j < kNumBodyJoints; ++j) {
+        const int wb = kBodyRtmIndices[j];
+        body_uv[v][j] = det.keypoints[wb];
+        body_scores[v][j] = det.scores[wb];
+      }
+      for (int j = 0; j < kNumExtraJoints; ++j) {
+        const int wb = kExtraIndices[j];
+        extra_uv[v][j] = det.keypoints[wb];
+        extra_scores[v][j] = det.scores[wb];
+      }
+    }
+
+    if (match.size() < 2) {
+      continue;
+    }
+
+    // Stage 5: Initial body triangulation + 100 mm chain-consistency gate (bias.py:observations).
+    std::vector<triangulated_point_t> initial_raw;
+    std::vector<std::vector<double>> filtered_body_scores;
+    std::vector<bool> consistent_views;
+    check_chain_consistency(cameras, body_uv, body_scores, initial_raw, filtered_body_scores,
+                            consistent_views, assoc_config_.chain_gate_m);
+
+    // Stage 6: Single-frame opposite-limb extrapolation + body 2D bias MLP + self-occlusion +
+    // weak-stereo rescue weights.
+    std::array<Eigen::Vector3d, kNumBodyJoints> approx_body;
+    const bool has_approx =
+        body_bias_mlp::extrapolate_missing_body_joints(initial_raw, approx_body);
+
+    std::vector<std::vector<Eigen::Vector2d>> corrected_body_uv = body_uv;
+    if (has_approx && body_bias_.is_loaded()) {
+      corrected_body_uv = body_bias_.correct(cameras, approx_body, body_uv, filtered_body_scores);
+      person.body_bias_applied = true;
+    }
+
+    if (has_approx) {
+      body_bias_mlp::apply_occlusion_and_relative_weights(
+          cameras, approx_body, filtered_body_scores, person.weak_body_pairs);
+    }
+
+    // Store per-view references and corrected 12 body joints for Marionette 16F 2D BA.
+    for (size_t v = 0; v < num_views; ++v) {
+      const int det_id = assoc.view_detection_ids[v];
+      if (det_id < 0) {
+        continue;
+      }
+      view_detection_ref_data_t ref;
+      ref.camera_index = static_cast<uint32_t>(v);
+      ref.detection_index = static_cast<uint32_t>(det_id);
+      ref.chain_consistent = consistent_views[v];
+      for (int j = 0; j < kNumBodyJoints; ++j) {
+        ref.corrected_body_uvs[3 * j + 0] = static_cast<float>(corrected_body_uv[v][j].x());
+        ref.corrected_body_uvs[3 * j + 1] = static_cast<float>(corrected_body_uv[v][j].y());
+        ref.corrected_body_uvs[3 * j + 2] = static_cast<float>(filtered_body_scores[v][j]);
+      }
+      person.sources.push_back(std::move(ref));
+    }
+
+    // Stage 7: Final single-frame triangulation of all 65 active keypoints (12 body + 53 extra).
+    const auto final_body = triangulate_joints(cameras, corrected_body_uv, filtered_body_scores);
+    auto final_extra = triangulate_joints(cameras, extra_uv, extra_scores);
+
+    // Anatomical radius gates for face (0.43 m), feet (0.32 m), and hands (0.265 m).
+    if (has_approx) {
+      const Eigen::Vector3d neck_ref = 0.5 * (approx_body[0] + approx_body[6]);
+      const std::array<std::tuple<Eigen::Vector3d, int, int, double>, 5> gates = {{
+          {neck_ref, 0, 5, 0.43},
+          {approx_body[5], 5, 8, 0.32},
+          {approx_body[11], 8, 11, 0.32},
+          {approx_body[2], 11, 32, 0.265},
+          {approx_body[8], 32, 53, 0.265},
+      }};
+      for (const auto& [origin, start, stop, radius] : gates) {
+        for (int idx = start; idx < stop; ++idx) {
+          if (final_extra[idx].valid && (final_extra[idx].position - origin).norm() > radius) {
+            final_extra[idx].valid = false;
+            final_extra[idx].confidence = 0.0f;
+            final_extra[idx].inlier_views = 0;
+            final_extra[idx].position = Eigen::Vector3d::Constant(nan_val);
           }
         }
       }
     }
-  }
 
-  std::vector<std::vector<roi_data>> rois;
-  inference_pose->process(images_list, rects, rois);
-
-  size_t flat_pose_index = 0;
-
-  std::vector<std::vector<pose_joints_t>> pose_joints_list(images_list.size());
-  for (size_t i = 0; i < images_list.size(); i++) {
-    for (size_t j = 0; j < rects[i].size(); j++, flat_pose_index++) {
-      const auto roi = rois.at(i).at(j);
-
-      const auto&& resized_size = cv::Size(288, 384);
-      const auto num_joints = dnn_inference_pose::num_joints;
-      const auto extend_width = resized_size.width * 2;
-      const auto extend_height = resized_size.height * 2;
-
-      std::vector<float> simcc_x(extend_width * num_joints);
-      std::vector<float> simcc_y(extend_height * num_joints);
-
-      inference_pose->copy_simcc_x_to_cpu(simcc_x.data(), flat_pose_index);
-      inference_pose->copy_simcc_y_to_cpu(simcc_y.data(), flat_pose_index);
-
-      const auto trans = get_transform(cv::Point2f(roi.center[0], roi.center[1]),
-                                       cv::Size2f(roi.scale[0], roi.scale[1]), resized_size);
-
-      cv::Mat inv_trans;
-      cv::invertAffineTransform(trans, inv_trans);
-
-      pose_joints_t pose_joints;
-      pose_joints.reserve(num_joints);
-      for (int joint_index = 0; joint_index < num_joints; ++joint_index) {
-        const auto x_biggest_iter =
-            std::max_element(simcc_x.begin() + joint_index * extend_width,
-                             simcc_x.begin() + joint_index * extend_width + extend_width);
-        const auto max_x_pos =
-            std::distance(simcc_x.begin() + joint_index * extend_width, x_biggest_iter);
-        const auto pose_x = max_x_pos / 2.0f;
-        const auto score_x = *x_biggest_iter;
-
-        const auto y_biggest_iter =
-            std::max_element(simcc_y.begin() + joint_index * extend_height,
-                             simcc_y.begin() + joint_index * extend_height + extend_height);
-        const auto max_y_pos =
-            std::distance(simcc_y.begin() + joint_index * extend_height, y_biggest_iter);
-        const auto pose_y = max_y_pos / 2.0f;
-        const auto score_y = *y_biggest_iter;
-
-        const auto score = (score_x + score_y) / 2;
-
-        const auto pose = inv_trans * cv::Point2f(pose_x, pose_y);
-        pose_joints.emplace_back(std::make_tuple(pose, score));
-      }
-
-      pose_joints_list[i].push_back(std::move(pose_joints));
-    }
-  }
-
-  result.views.resize(images_list.size());
-  for (size_t view_index = 0; view_index < images_list.size(); ++view_index) {
-    auto& out_view = result.views[view_index];
-    out_view.poses.reserve(rects[view_index].size());
-    for (size_t pose_index = 0; pose_index < rects[view_index].size(); ++pose_index) {
-      mvpose_pose2d pose;
-      pose.bbox = rects[view_index][pose_index];
-      pose.bbox_score =
-          pose_index < rect_scores[view_index].size() ? rect_scores[view_index][pose_index] : -1.0f;
-      const auto& joints = pose_joints_list[view_index][pose_index];
-      pose.joints.resize(joints.size());
-      pose.scores.resize(joints.size());
-      for (size_t joint_index = 0; joint_index < joints.size(); ++joint_index) {
-        pose.joints[joint_index] = std::get<0>(joints[joint_index]);
-        pose.scores[joint_index] = std::get<1>(joints[joint_index]);
-      }
-      out_view.poses.emplace_back(std::move(pose));
-    }
-  }
-
-  const auto matched_list_internal = matcher->compute_matches(pose_joints_list, cameras_list);
-  result.matched_list.reserve(matched_list_internal.size());
-  for (const auto& matched : matched_list_internal) {
-    mvpose_match_t match;
-    match.reserve(matched.size());
-    for (const auto& p : matched) {
-      match.emplace_back(mvpose_pose_id_t{p.first, p.second});
-    }
-    result.matched_list.emplace_back(std::move(match));
-  }
-
-  std::vector<glm::vec3> markers;
-  for (const auto& matched : matched_list_internal) {
-    constexpr size_t kCoco17NumPoints = 17;
-    for (size_t joint_index = 0; joint_index < kCoco17NumPoints; joint_index++) {
-      std::vector<glm::vec2> pts;
-      std::vector<stargazer::camera_t> cams;
-      for (std::size_t i = 0; i < matched.size(); i++) {
-        const auto pt =
-            std::get<0>(pose_joints_list[matched[i].first][matched[i].second][joint_index]);
-        const auto score =
-            std::get<1>(pose_joints_list[matched[i].first][matched[i].second][joint_index]);
-        if (score > 0.7f) {
-          pts.push_back(glm::vec2(pt.x, pt.y));
-          cams.push_back(cameras_list[matched[i].first]);
-        }
-      }
-      if (pts.size() >= 2) {
-        markers.push_back(triangulate(pts, cams));
+    // Populate active-65 keypoint arrays and legacy flat points3d list.
+    for (int j = 0; j < kNumBodyJoints; ++j) {
+      const int active_idx = wholebody_to_active65(kBodyRtmIndices[j]);
+      if (active_idx >= 0 && final_body[j].valid) {
+        person.keypoints_xyz[active_idx] = final_body[j].position.cast<float>();
+        person.keypoints_conf[active_idx] = final_body[j].confidence;
+        person.inlier_views[active_idx] = final_body[j].inlier_views;
       }
     }
+    for (int j = 0; j < kNumExtraJoints; ++j) {
+      const int active_idx = wholebody_to_active65(kExtraIndices[j]);
+      if (active_idx >= 0 && final_extra[j].valid) {
+        person.keypoints_xyz[active_idx] = final_extra[j].position.cast<float>();
+        person.keypoints_conf[active_idx] = final_extra[j].confidence;
+        person.inlier_views[active_idx] = final_extra[j].inlier_views;
+      }
+    }
+
+    // Stage 8: Stateless 3D hand denoising & PIP/DIP flexion MLP (hands.npz).
+    for (int side = 0; side < 2; ++side) {
+      const int extra_offset = (side == 0) ? 11 : 32;
+      const int wrist_body_idx = (side == 0) ? 2 : 8;
+      Eigen::Vector3d wrist_ref = Eigen::Vector3d::Constant(nan_val);
+      if (final_body[wrist_body_idx].valid) {
+        wrist_ref = final_body[wrist_body_idx].position;
+      } else if (has_approx) {
+        wrist_ref = approx_body[wrist_body_idx];
+      }
+
+      std::vector<triangulated_point_t> raw_hand(
+          final_extra.begin() + extra_offset,
+          final_extra.begin() + extra_offset + kNumHandLandmarks);
+      std::vector<std::vector<Eigen::Vector2d>> hand_uv(num_views);
+      std::vector<std::vector<double>> hand_scores(num_views);
+      for (size_t v = 0; v < num_views; ++v) {
+        hand_uv[v].assign(extra_uv[v].begin() + extra_offset,
+                          extra_uv[v].begin() + extra_offset + kNumHandLandmarks);
+        hand_scores[v].assign(extra_scores[v].begin() + extra_offset,
+                              extra_scores[v].begin() + extra_offset + kNumHandLandmarks);
+      }
+
+      auto hand_prim =
+          hand_denoise_.estimate(side, cameras, wrist_ref, raw_hand, hand_uv, hand_scores);
+      if (side == 0) {
+        person.left_hand = std::move(hand_prim);
+      } else {
+        person.right_hand = std::move(hand_prim);
+      }
+    }
+
+    // Legacy points3d output (valid active keypoints for viewer marker compatibility).
+    for (int a = 0; a < kNumActiveKeypoints; ++a) {
+      if (person.keypoints_conf[a] > 0.0f && person.keypoints_xyz[a].allFinite()) {
+        const auto& pt = person.keypoints_xyz[a];
+        result.points3d.emplace_back(pt.x(), pt.y(), pt.z());
+      }
+    }
+
+    result.matched_list.push_back(std::move(match));
+    result.persons.push_back(std::move(person));
   }
-  result.points3d = std::move(markers);
+
   return result;
 }
 
-static void load_model(std::string model_path, std::vector<uint8_t>& data) {
-  std::ifstream ifs;
-  ifs.open(model_path, std::ios_base::in | std::ios_base::binary);
-  if (ifs.fail()) {
-    spdlog::error("File open error: %s", model_path);
-    std::quick_exit(0);
-  }
-
-  ifs.seekg(0, std::ios::end);
-  const auto length = ifs.tellg();
-  ifs.seekg(0, std::ios::beg);
-
-  data.resize(length);
-
-  ifs.read((char*)data.data(), length);
-  if (ifs.fail()) {
-    spdlog::error("File read error: %s", model_path);
-    std::quick_exit(0);
-  }
-}
-
-mvpose::mvpose() {
-  std::vector<uint8_t> det_model_data;
-  {
-    const auto model_path = "../models/mvpose/rtmdet_m_640-8xb32_coco-person-fp16.trt";
-    std::vector<uint8_t> data;
-    load_model(model_path, data);
-
-    det_model_data = std::move(data);
-  }
-
-  inference_det.reset(new dnn_inference_det_trt(det_model_data, 5));
-
-  std::vector<uint8_t> pose_model_data;
-  {
-    const auto model_path = "../models/mvpose/rtmpose-l_8xb32-270e_coco-wholebody-384x288-fp16.trt";
-    std::vector<uint8_t> data;
-    load_model(model_path, data);
-
-    pose_model_data = std::move(data);
-  }
-
-  inference_pose.reset(new dnn_inference_pose_trt(pose_model_data, 100));
-
-  matcher.reset(new mvpose_matcher());
-}
-
-mvpose::~mvpose() = default;
 }  // namespace stargazer::mvpose
