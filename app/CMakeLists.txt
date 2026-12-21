@@ -252,3 +252,41 @@ target_compile_options(stargazer_pose_stream
 
 set_target_properties(stargazer_pose_stream PROPERTIES
     CXX_STANDARD 20)
+
+# Offline multi-camera IR 2D -> 3D marker reconstruction batch CLI
+add_executable(stargazer_ir_reconstruct
+    ${CMAKE_CURRENT_LIST_DIR}/ir_reconstruct_app.cpp
+)
+
+add_dependencies(stargazer_ir_reconstruct
+    stargazer
+)
+
+target_link_directories(stargazer_ir_reconstruct
+    PRIVATE
+    ${VCPKG_ROOT}/installed/x64-linux/lib/
+)
+
+target_link_libraries(stargazer_ir_reconstruct
+    PRIVATE
+    stargazer
+    opencv_core
+    opencv_imgproc
+    opencv_calib3d
+    unofficial::sqlite3::sqlite3
+    nlohmann_json::nlohmann_json
+    spdlog::spdlog_header_only
+    glm::glm
+    $<$<NOT:$<BOOL:${WIN32}>>:pthread>
+    $<$<NOT:$<BOOL:${WIN32}>>:dl>
+)
+
+target_compile_options(stargazer_ir_reconstruct
+    PRIVATE
+    $<$<CXX_COMPILER_ID:Clang>:-Wall -Wextra -Wno-unused-parameter>
+    $<$<CXX_COMPILER_ID:Clang>:$<$<CONFIG:RELEASE>:-O2>>
+    $<$<CXX_COMPILER_ID:Clang>:$<$<CONFIG:DEBUG>:-g -O0>>
+)
+
+set_target_properties(stargazer_ir_reconstruct PROPERTIES
+    CXX_STANDARD 20)
