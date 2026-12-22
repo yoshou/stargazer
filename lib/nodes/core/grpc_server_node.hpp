@@ -146,16 +146,23 @@ class SensorServiceImpl final : public Sensor::Service {
     }
 
     std::vector<std::shared_ptr<sphere_subscriber_t>> subs;
+    bool lossless;
+    size_t max_q;
     {
       std::lock_guard<std::mutex> lock(mtx_);
       subs = sphere_subs_;
+      lossless = lossless_;
+      max_q = max_queue_size_;
     }
     for (auto& sub : subs) {
-      std::lock_guard<std::mutex> sl(sub->mtx);
-      if (sub->closed) continue;
-      if (!lossless_ && sub->queue.size() >= max_queue_size_) {
-        sub->queue.pop_front();
+      std::unique_lock<std::mutex> sl(sub->mtx);
+      if (lossless) {
+        sub->cv.wait(sl,
+                     [&] { return sub->closed || shutdown_.load() || sub->queue.size() < max_q; });
+      } else {
+        while (sub->queue.size() >= max_q) sub->queue.pop_front();
       }
+      if (sub->closed || shutdown_.load()) continue;
       sub->queue.push_back(response);
       sub->cv.notify_one();
     }
@@ -242,6 +249,7 @@ class SensorServiceImpl final : public Sensor::Service {
         }
         msg = std::move(sub->queue.front());
         sub->queue.pop_front();
+        sub->cv.notify_all();
       }
       if (!writer->Write(msg)) {
         break;
@@ -251,6 +259,7 @@ class SensorServiceImpl final : public Sensor::Service {
     {
       std::lock_guard<std::mutex> sl(sub->mtx);
       sub->closed = true;
+      sub->cv.notify_all();
     }
     {
       std::lock_guard<std::mutex> lock(mtx_);

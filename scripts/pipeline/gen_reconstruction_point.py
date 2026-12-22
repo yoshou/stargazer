@@ -185,7 +185,8 @@ def epipolar_reconstruction_subgraph() -> dict:
             ),
             node("frame_number_ordering", "frame_number_ordering", inputs={"default": "epipolar_reconstruction"}),
             marker_property("frame_number_ordering"),
-            node("grpc_server", "grpc_server", inputs={"sphere": "frame_number_ordering"}),
+            # Preserve ordered marker frames when database playback delivers a burst.
+            node("grpc_server", "grpc_server", lossless=True, inputs={"sphere": "frame_number_ordering"}),
         ]
     )
     return subgraph("epipolar_reconstruction_subgraph", nodes=nodes)

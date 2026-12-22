@@ -175,6 +175,7 @@ class epipolar_reconstruct_node : public coalsack::graph_node {
       }
       marker_msg->set_data(marker_data);
       marker_msg->set_frame_number(frame_msg->get_frame_number());
+      marker_msg->set_timestamp(frame_msg->get_timestamp());
       output->send(marker_msg);
     }
   }
