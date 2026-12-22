@@ -258,13 +258,18 @@ def reconstruction_nodes(model: str, cameras: list[dict], *, panoptic: bool = Fa
 
 
 def result_nodes(*, stream_primitives: bool = False) -> list[dict]:
-    inputs = {"sphere": "ordering"}
+    nodes = [node("markers", "reconstruction_result_markers", inputs={"default": "reconstruct"})]
+    # MVPose uses one worker and skips bundles with fewer than two views.
+    # Preserve its original frame numbers without waiting for the missing ones.
+    source = "markers" if stream_primitives else "ordering"
+    inputs = {"sphere": source}
     if stream_primitives:
         inputs["pose_primitives"] = "reconstruct"
+    else:
+        nodes.append(node("ordering", "frame_number_ordering", inputs={"default": "markers"}))
     return [
-        node("markers", "reconstruction_result_markers", inputs={"default": "reconstruct"}),
-        node("ordering", "frame_number_ordering", inputs={"default": "markers"}),
-        marker_property("ordering"),
+        *nodes,
+        marker_property(source),
         node("grpc_server", "grpc_server", address="0.0.0.0:50052", inputs=inputs),
     ]
 
