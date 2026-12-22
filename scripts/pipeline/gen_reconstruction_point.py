@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import sys
 
-from pipeline import Config, camera_id, config_dict, image_properties, node, node_ref, pipeline_def, require_output_path, subgraph
+from cameras import IR_CAPTURE_CAMERAS, IR_PLAYBACK_CAMERAS
+from pipeline import (
+    Config, camera_id, config_dict, image_properties, marker_property, node, node_ref,
+    pipeline_def, pose_properties, require_output_path, subgraph,
+)
 
 
-IR_CAPTURE_CAMERAS = list(range(1, 25))
-IR_PLAYBACK_CAMERAS = list(range(1, 21))
 IMU_TOPICS = [
     "imu1",
     "imu2",
@@ -179,9 +181,10 @@ def epipolar_reconstruction_subgraph() -> dict:
                 "epipolar_reconstruction",
                 "epipolar_reconstruction",
                 inputs={"default": "parallel_queue", **camera_inputs, "axis": "load_axis"},
+                properties=pose_properties(f"camera{index}" for index in IR_PLAYBACK_CAMERAS),
             ),
             node("frame_number_ordering", "frame_number_ordering", inputs={"default": "epipolar_reconstruction"}),
-            node("marker_property", "marker_property", inputs={"default": "frame_number_ordering"}),
+            marker_property("frame_number_ordering"),
             node("grpc_server", "grpc_server", inputs={"sphere": "frame_number_ordering"}),
         ]
     )

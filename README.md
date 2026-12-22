@@ -12,6 +12,7 @@ $ cmake .. && make -j
 
 ## Dependencies
 
+* Python 3.10 or newer for pipeline generation (standard library only)
 * [OpenCV](https://github.com/opencv/opencv)
 * [Eigen3](https://gitlab.com/libeigen/eigen)
 * [Ceres Solver](http://ceres-solver.org)
@@ -28,52 +29,52 @@ $ cmake .. && make -j
 
 ## Usage
 
-The processing pipeline is defined as a node graph in a JSON configuration file.
+### Generate pipeline configurations
 
-```json
-{
-    "subgraphs": [
-        {
-            "name": "my_subgraph",
-            "nodes": [
-                { "name": "load_blob", "type": "load_blob" },
-                { "name": "decode_jpeg", "type": "decode_jpeg",
-                  "inputs": { "default": "load_blob" } },
-                { "name": "approximate_time_sync", "type": "approximate_time_sync",
-                  "inputs": { "camera0": "decode_jpeg" } },
-                { "name": "dust3r_pose", "type": "dust3r_calibration",
-                  "inputs": { "default": "approximate_time_sync" },
-                  "model_path": "models/dust3r_512x288.onnx" }
-            ]
-        }
-    ],
-    "pipelines": {
-        "my_pipeline": {
-            "subgraphs": [
-                { "name": "main", "extends": ["my_subgraph"] }
-            ]
-        }
-    },
-    "pipeline": "my_pipeline"
-}
+Edit the Python definitions in [scripts/pipeline](scripts/pipeline/). Each
+`gen_<name>.py` writes `config/<name>.json`. The default build, viewer and pose
+stream targets generate these files automatically. Stargazer reads the JSON at
+runtime. Keep local edits in the Python sources, since regeneration overwrites the
+generated files. Git tracks the camera parameter files `config/parameters_color.json`
+and `config/parameters_ir.json` separately.
+
+From the repository root, generate all pipelines without a C++ build or model files.
+
+```console
+$ python3 scripts/pipeline/generate.py
 ```
+
+To generate just one configuration, pass its output path to the corresponding script.
+
+```console
+$ python3 scripts/pipeline/gen_capture.py config/capture.json
+```
+
+See the [pipeline configuration reference](docs/pipeline-config.md) for the JSON format.
+Run the following commands from the build directory so relative paths resolve correctly.
 
 #### Run the GUI viewer
 
 ```console
-$ ./stargazer_viewer --config ../config/calibration_dust3r.json
+$ ./stargazer_viewer ../config/calibration_dust3r.json -p ../config/parameters_color.json
+```
+
+#### Run a headless pipeline
+
+```console
+$ ./stargazer_pose_stream --config ../config/reconstruction_image.json --calib ../config/parameters_color.json
 ```
 
 #### Run the headless gRPC server
 
 ```console
-$ ./stargazer_grpc_server --config ../config/calibration_dust3r.json
+$ ./stargazer_grpc_server --headless
 ```
 
-#### Control the pipeline via CLI
+#### Control the viewer pipeline via CLI
 
 ```console
-$ ../scripts/pipeline_ctl.py start
-$ ../scripts/pipeline_ctl.py status
-$ ../scripts/pipeline_ctl.py stop
+$ python3 ../scripts/pipeline_ctl.py start
+$ python3 ../scripts/pipeline_ctl.py status
+$ python3 ../scripts/pipeline_ctl.py stop
 ```

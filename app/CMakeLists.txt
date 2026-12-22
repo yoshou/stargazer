@@ -65,6 +65,7 @@ add_executable(stargazer_viewer
 )
 
 add_dependencies(stargazer_viewer
+    stargazer_configs
     stargazer
     stargazer_shaders
     stargazer_fonts
@@ -202,6 +203,7 @@ add_executable(stargazer_pose_stream
 )
 
 add_dependencies(stargazer_pose_stream
+    stargazer_configs
     stargazer
     stargazer_sensor_grpc_proto
     stargazer_voxelpose

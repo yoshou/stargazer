@@ -2,17 +2,11 @@ from __future__ import annotations
 
 import sys
 
-from pipeline import Config, camera_id, config_dict, image_properties, node, node_ref, pipeline_def, require_output_path, subgraph
-
-
-COLOR_CAMERAS = [
-    {"suffix": 101, "id": 26, "address": "192.168.0.26", "master": True},
-    {"suffix": 102, "id": 27, "address": "192.168.0.27", "master": False},
-    {"suffix": 103, "id": 28, "address": "192.168.0.28", "master": False},
-    {"suffix": 104, "id": 29, "address": "192.168.0.29", "master": False},
-    {"suffix": 105, "id": 30, "address": "192.168.0.30", "master": False},
-]
-PANOPTIC_CAMERAS = ["00_03", "00_06", "00_12", "00_13", "00_23"]
+from cameras import COLOR_CAMERAS, PANOPTIC_CAMERAS
+from pipeline import (
+    Config, camera_id, config_dict, image_properties, marker_property, node, node_ref,
+    pipeline_def, pose_properties, require_output_path, subgraph,
+)
 
 
 def feature_properties() -> list[dict]:
@@ -213,11 +207,11 @@ def make_playback_camera(camera: dict) -> dict:
     )
 
 
-def make_panoptic_camera(name: str) -> dict:
+def make_panoptic_camera(name: str, *, calibrated: bool = False) -> dict:
     return subgraph(
         name,
         extends=["playback_panoptic_subgraph"],
-        id=name,
+        id=f"panoptic_{name}" if calibrated else name,
         fps=30,
         nodes=[
             node("load_panoptic", topic_name=name),
@@ -238,72 +232,65 @@ def feature_render(camera_name: str, *, width: int, height: int) -> dict:
     )
 
 
-def voxelpose_reconstruction_subgraph() -> dict:
-    nodes = [
-        node(f"load_camera{camera['suffix']}", "load_parameter", id=camera_id(camera["id"]))
-        for camera in COLOR_CAMERAS
+def reconstruction_nodes(model: str, cameras: list[dict], *, panoptic: bool = False) -> list[dict]:
+    names = [camera["name"] for camera in cameras]
+    loaders = {name: f"load_camera_{name}" if panoptic else f"load_{name}" for name in names}
+    grid = dict(grid_center_x=0.0, grid_center_y=-500.0, grid_center_z=800.0) if panoptic else {}
+    return [
+        *(node(loaders[c["name"]], "load_parameter", id=c["id"]) for c in cameras),
+        node("load_axis", "load_parameter", id="panoptic_scene" if panoptic else "scene"),
+        node("numbering", "frame_number_numbering"),
+        node("object_to_frame", "object_to_frame", inputs={"default": "numbering"}),
+        node("unframe_image_fields", "unframe_image_fields", inputs={"default": "object_to_frame"}),
+        node("queue", "parallel_queue", num_threads=1, inputs={"default": "unframe_image_fields"}),
+        node(
+            "reconstruct",
+            model,
+            inputs={
+                "default": "queue",
+                **{f"camera.{name}": loader for name, loader in loaders.items()},
+                "axis": "load_axis",
+            },
+            properties=pose_properties(names),
+            **grid,
+        ),
     ]
-    nodes.extend(
-        [
-            node("load_axis", "load_parameter", id="scene"),
-            node("numbering", "frame_number_numbering"),
-            node("object_to_frame", "object_to_frame", inputs={"default": "numbering"}),
-            node("unframe_image_fields", "unframe_image_fields", inputs={"default": "object_to_frame"}),
-            node("queue", "parallel_queue", num_threads=1, inputs={"default": "unframe_image_fields"}),
-            node(
-                "reconstruct",
-                "voxelpose_reconstruction",
-                inputs={
-                    "default": "queue",
-                    **{f"camera.camera{camera['suffix']}": f"load_camera{camera['suffix']}" for camera in COLOR_CAMERAS},
-                    "axis": "load_axis",
-                },
-            ),
-        ]
-    )
-    nodes.extend(feature_render(f"camera{camera['suffix']}", width=960, height=540) for camera in COLOR_CAMERAS)
-    nodes.extend(
-        [
-            node("markers", "reconstruction_result_markers", inputs={"default": "reconstruct"}),
-            node("ordering", "frame_number_ordering", inputs={"default": "markers"}),
-            node("marker_property", "marker_property", inputs={"default": "ordering"}),
-            node("grpc_server", "grpc_server", address="0.0.0.0:50052", inputs={"sphere": "ordering"}),
-        ]
-    )
-    return subgraph("voxelpose_reconstruction_subgraph", nodes=nodes)
 
 
-def mvpose_reconstruction_subgraph() -> dict:
-    nodes = [
-        node(f"load_camera{camera['suffix']}", "load_parameter", id=camera_id(camera["id"]))
-        for camera in COLOR_CAMERAS
+def result_nodes(*, stream_primitives: bool = False) -> list[dict]:
+    inputs = {"sphere": "ordering"}
+    if stream_primitives:
+        inputs["pose_primitives"] = "reconstruct"
+    return [
+        node("markers", "reconstruction_result_markers", inputs={"default": "reconstruct"}),
+        node("ordering", "frame_number_ordering", inputs={"default": "markers"}),
+        marker_property("ordering"),
+        node("grpc_server", "grpc_server", address="0.0.0.0:50052", inputs=inputs),
     ]
-    nodes.extend(
-        [
-            node("load_axis", "load_parameter", id="scene"),
-            node("numbering", "frame_number_numbering"),
-            node("queue", "parallel_queue", num_threads=1, inputs={"default": "numbering"}),
-            node(
-                "reconstruct",
-                "mvpose_reconstruction",
-                inputs={
-                    "default": "queue",
-                    **{f"camera.camera{camera['suffix']}": f"load_camera{camera['suffix']}" for camera in COLOR_CAMERAS},
-                    "axis": "load_axis",
-                },
-            ),
-            node(
-                "dump_reconstruction",
-                "dump_reconstruction",
-                db_path="../data/mvpose_dump.db",
-                topic_name="mvpose_reconstruction",
-                inputs={"default": "reconstruct"},
-            ),
-            node("marker_property", "marker_property", inputs={"default": "reconstruct"}),
-        ]
+
+
+def voxelpose_reconstruction_subgraph(cameras: list[dict], *, panoptic: bool = False) -> dict:
+    name = "panoptic_voxelpose_reconstruction" if panoptic else "voxelpose_reconstruction"
+    width, height = (1920, 1080) if panoptic else (960, 540)
+    nodes = reconstruction_nodes("voxelpose_reconstruction", cameras, panoptic=panoptic)
+    nodes.extend(feature_render(c["name"], width=width, height=height) for c in cameras)
+    nodes.extend(result_nodes())
+    return subgraph(f"{name}_subgraph", nodes=nodes)
+
+
+def mvpose_reconstruction_subgraph(cameras: list[dict]) -> dict:
+    nodes = reconstruction_nodes("mvpose_reconstruction", cameras)
+    nodes.append(
+        node(
+            "dump_reconstruction",
+            "dump_reconstruction",
+            db_path="../data/mvpose_dump.db",
+            topic_name="mvpose_reconstruction",
+            inputs={"default": "reconstruct"},
+        )
     )
-    nodes.extend(feature_render(f"camera{camera['suffix']}", width=960, height=540) for camera in COLOR_CAMERAS)
-    nodes.extend(feature_render(name, width=1920, height=1080) for name in PANOPTIC_CAMERAS)
+    nodes.extend(result_nodes(stream_primitives=True))
+    nodes.extend(feature_render(c["name"], width=960, height=540) for c in cameras)
     return subgraph("mvpose_reconstruction_subgraph", nodes=nodes)
 
 
@@ -326,7 +313,7 @@ def mvp_reconstruction_subgraph() -> dict:
                     "axis": "load_axis",
                 },
             ),
-            node("marker_property", "marker_property", inputs={"default": "reconstruct"}),
+            marker_property("reconstruct"),
         ]
     )
     return subgraph("mvp_reconstruction_subgraph", nodes=nodes)
@@ -423,38 +410,36 @@ def playback_panoptic_pipeline() -> tuple[str, dict]:
     return pipeline_def("playback_panoptic", subgraphs=subgraphs)
 
 
-def voxelpose_pipeline() -> tuple[str, dict]:
-    subgraphs = [make_playback_camera(camera) for camera in COLOR_CAMERAS]
-    subgraphs.append(
-        sync_subgraph(
-            "sync",
-            interval=33.833,
-            image_inputs={f"camera{camera['suffix']}": node_ref(f"camera{camera['suffix']}", "decode_jpeg") for camera in COLOR_CAMERAS},
-        )
+def reconstruction_pipeline(name: str, cameras: list[dict]) -> tuple[str, dict]:
+    sync = sync_subgraph(
+        "sync",
+        interval=33.833,
+        image_inputs={c["name"]: node_ref(c["name"], "decode_jpeg") for c in cameras},
     )
-    subgraphs.append(
-        subgraph(
-            "voxelpose_reconstruction",
-            extends=["voxelpose_reconstruction_subgraph"],
-            nodes=[node("numbering", inputs={"default": "approximate_time_sync_images"})],
-        )
+    reconstruction = subgraph(
+        name,
+        extends=[f"{name}_subgraph"],
+        nodes=[node("numbering", inputs={"default": "approximate_time_sync_images"})],
     )
-    return pipeline_def("voxelpose_reconstruction", subgraphs=subgraphs)
+    return pipeline_def(name, subgraphs=[*cameras, sync, reconstruction])
 
 
 def build_config() -> Config:
+    color = [make_playback_camera(c) for c in COLOR_CAMERAS]
+    panoptic = [make_panoptic_camera(name, calibrated=True) for name in PANOPTIC_CAMERAS]
     data = config_dict(
         pipeline="voxelpose_reconstruction",
         subgraphs=[
             record_subgraph(),
             playback_color_subgraph(),
             playback_panoptic_subgraph(),
-            voxelpose_reconstruction_subgraph(),
-            mvpose_reconstruction_subgraph(),
+            voxelpose_reconstruction_subgraph(color),
+            mvpose_reconstruction_subgraph(color),
             mvp_reconstruction_subgraph(),
             color_cluster_subgraph("raspi_color_cluster_master", master=True),
             color_cluster_subgraph("raspi_color_cluster_slave", master=False),
             color_receiver_subgraph(),
+            voxelpose_reconstruction_subgraph(panoptic, panoptic=True),
         ],
         pipelines=dict(
             [
@@ -462,9 +447,10 @@ def build_config() -> Config:
                 capture_color_pipeline(),
                 playback_color_pipeline(),
                 playback_panoptic_pipeline(),
-                voxelpose_pipeline(),
-                pipeline_def("mvpose_reconstruction", subgraphs=[subgraph("mvpose_reconstruction", extends=["mvpose_reconstruction_subgraph"])]),
+                reconstruction_pipeline("voxelpose_reconstruction", color),
+                reconstruction_pipeline("mvpose_reconstruction", color),
                 pipeline_def("mvp_reconstruction", subgraphs=[subgraph("mvp_reconstruction", extends=["mvp_reconstruction_subgraph"])]),
+                reconstruction_pipeline("panoptic_voxelpose_reconstruction", panoptic),
             ]
         ),
     )

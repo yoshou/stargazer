@@ -2,19 +2,8 @@ from __future__ import annotations
 
 import sys
 
+from cameras import COLOR_CAMERAS, IR_CAPTURE_CAMERAS, IR_PLAYBACK_CAMERAS, PANOPTIC_CAMERAS
 from pipeline import Config, camera_id, collected_properties, config_dict, image_properties, node, node_ref, pipeline_def, require_output_path, subgraph
-
-
-IR_CAPTURE_CAMERAS = list(range(1, 25))
-IR_PLAYBACK_CAMERAS = list(range(1, 21))
-COLOR_CAMERAS = [
-    {"suffix": 101, "id": 26, "address": "192.168.0.26", "master": True},
-    {"suffix": 102, "id": 27, "address": "192.168.0.27", "master": False},
-    {"suffix": 103, "id": 28, "address": "192.168.0.28", "master": False},
-    {"suffix": 104, "id": 29, "address": "192.168.0.29", "master": False},
-    {"suffix": 105, "id": 30, "address": "192.168.0.30", "master": False},
-]
-PANOPTIC_CAMERAS = ["00_03", "00_06", "00_12", "00_13", "00_23"]
 
 
 def playback_subgraph() -> dict:
@@ -63,6 +52,12 @@ def playback_color_subgraph() -> dict:
         nodes=[
             node("load_blob", "load_blob"),
             node("decode_jpeg", "decode_jpeg", inputs={"default": "load_blob"}),
+            node(
+                "display_image",
+                "image_property",
+                inputs={"default": "decode_jpeg"},
+                properties=image_properties(include_received=True),
+            ),
             node("load_marker", "load_marker"),
         ],
         outputs=["load_marker"],
@@ -170,8 +165,9 @@ def color_receiver_subgraph() -> dict:
     )
 
 
-def calibration_scene_subgraph() -> dict:
-    nodes = [node(f"load_camera{index}", "load_parameter", id=camera_id(index)) for index in IR_PLAYBACK_CAMERAS]
+def calibration_scene_subgraph(name: str, cameras: list[dict]) -> dict:
+    names = [camera["name"] for camera in cameras]
+    nodes = [node(f"load_{camera['name']}", "load_parameter", id=camera["id"]) for camera in cameras]
     nodes.extend(
         [
             node("frame_number_numbering", "frame_number_numbering"),
@@ -180,17 +176,17 @@ def calibration_scene_subgraph() -> dict:
             node(
                 "scene_calibration",
                 "scene_calibration",
-                properties=collected_properties([f"camera{index}" for index in IR_PLAYBACK_CAMERAS]),
+                properties=collected_properties(names),
                 inputs={
                     "calibrate": "calibrate_action",
                     "default": "object_mux",
-                    **{f"camera.camera{index}": f"load_camera{index}" for index in IR_PLAYBACK_CAMERAS},
+                    **{f"camera.{camera}": f"load_{camera}" for camera in names},
                 },
             ),
             node("store_scene", "store_parameter", inputs={"default": "scene_calibration"}),
         ]
     )
-    return subgraph("calibration_scene_subgraph", nodes=nodes)
+    return subgraph(f"{name}_subgraph", nodes=nodes)
 
 
 def make_ir_playback_camera(index: int) -> dict:
@@ -356,26 +352,38 @@ def playback_panoptic_pipeline() -> tuple[str, dict]:
     return pipeline_def("playback_panoptic", subgraphs=subgraphs)
 
 
-def calibration_scene_pipeline() -> tuple[str, dict]:
-    subgraphs = [make_ir_playback_camera(index) for index in IR_PLAYBACK_CAMERAS]
-    subgraphs.append(
-        subgraph(
-            "sync",
-            nodes=[
-                node("approximate_time_sync_images", "approximate_time_sync", interval=11.611, inputs={f"camera{index}": node_ref(f"camera{index}", "decode_jpeg") for index in IR_PLAYBACK_CAMERAS}),
-                node("approximate_time_sync_markers", "approximate_time_sync", interval=11.611, inputs={f"camera{index}": node_ref(f"camera{index}", "load_marker") for index in IR_PLAYBACK_CAMERAS}),
-                node("marker_gate", "gate", inputs={"default": "approximate_time_sync_markers"}),
-                node("keypoint_to_float2", "keypoint_to_float2_map", inputs={"default": "marker_gate"}),
-            ],
-        )
+def calibration_scene_pipeline(
+    name: str, instance: str, cameras: list[dict], interval: float
+) -> tuple[str, dict]:
+    names = [camera["name"] for camera in cameras]
+    sync = subgraph(
+        "sync",
+        nodes=[
+            node(
+                "approximate_time_sync_images", "approximate_time_sync", interval=interval,
+                inputs={camera: node_ref(camera, "decode_jpeg") for camera in names},
+            ),
+            node(
+                "approximate_time_sync_markers", "approximate_time_sync", interval=interval,
+                inputs={camera: node_ref(camera, "load_marker") for camera in names},
+            ),
+            node("marker_gate", "gate", inputs={"default": "approximate_time_sync_markers"}),
+            node("keypoint_to_float2", "keypoint_to_float2_map", inputs={"default": "marker_gate"}),
+        ],
     )
-    subgraphs.append(subgraph("axis_calibration", extends=["calibration_scene_subgraph"], nodes=[node("frame_number_numbering", inputs={"default": "keypoint_to_float2"})]))
-    return pipeline_def("calibration_scene", subgraphs=subgraphs)
+    calibration = subgraph(
+        instance,
+        extends=[f"{name}_subgraph"],
+        nodes=[node("frame_number_numbering", inputs={"default": "keypoint_to_float2"})],
+    )
+    return pipeline_def(name, subgraphs=[*cameras, sync, calibration])
 
 
 def build_config() -> Config:
+    ir = [make_ir_playback_camera(i) for i in IR_PLAYBACK_CAMERAS]
+    color = [make_color_playback_camera(c) for c in COLOR_CAMERAS]
     data = config_dict(
-        pipeline="calibration_scene",
+        pipeline="calibration_scene_color",
         subgraphs=[
             playback_subgraph(),
             playback_panoptic_subgraph(),
@@ -387,9 +395,20 @@ def build_config() -> Config:
             color_cluster_subgraph("raspi_color_cluster_master", master=True),
             color_cluster_subgraph("raspi_color_cluster_slave", master=False),
             color_receiver_subgraph(),
-            calibration_scene_subgraph(),
+            calibration_scene_subgraph("calibration_scene", ir),
+            calibration_scene_subgraph("calibration_scene_color", color),
         ],
-        pipelines=dict([record_color_pipeline(), record_ir_pipeline(), capture_ir_pipeline(), capture_color_pipeline(), playback_ir_pipeline(), playback_color_pipeline(), playback_panoptic_pipeline(), calibration_scene_pipeline()]),
+        pipelines=dict([
+            record_color_pipeline(),
+            record_ir_pipeline(),
+            capture_ir_pipeline(),
+            capture_color_pipeline(),
+            playback_ir_pipeline(),
+            playback_color_pipeline(),
+            playback_panoptic_pipeline(),
+            calibration_scene_pipeline("calibration_scene", "axis_calibration", ir, 11.611),
+            calibration_scene_pipeline("calibration_scene_color", "color_calibration", color, 33.833),
+        ]),
     )
     return Config.from_dict(data)
 

@@ -3,10 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-CAPTURE_JSON="${REPO_DIR}/config/capture.json"
 SERVER_BIN="${REPO_DIR}/coalsack/build/graph_proc_server"
 VIEWER_BIN="${REPO_DIR}/build/stargazer_viewer"
-BACKUP_JSON="${CAPTURE_JSON}.bak"
 
 # Verify required binaries exist
 if [[ ! -x "${SERVER_BIN}" ]]; then
@@ -19,28 +17,23 @@ if [[ ! -x "${VIEWER_BIN}" ]]; then
     exit 1
 fi
 
-# Switch pipeline to capture_ir (backup first)
-cp "${CAPTURE_JSON}" "${BACKUP_JSON}"
-
+CAPTURE_JSON=$(mktemp)
 cleanup() {
-    # Restore capture.json
-    if [[ -f "${BACKUP_JSON}" ]]; then
-        cp "${BACKUP_JSON}" "${CAPTURE_JSON}"
-        rm -f "${BACKUP_JSON}"
-        echo "Restored ${CAPTURE_JSON}"
-    fi
+    rm -f "${CAPTURE_JSON}"
     # Kill all child processes of this script
     jobs -p | xargs -r kill 2>/dev/null || true
 }
 trap cleanup EXIT
 
-python3 -c "
-import json, sys
-path = sys.argv[1]
-d = json.load(open(path))
-d['pipeline'] = 'capture_ir'
-json.dump(d, open(path, 'w'), indent=2)
-" "${CAPTURE_JSON}"
+# Generate a private configuration so the test never rewrites the viewer's config.
+PYTHONPATH="${SCRIPT_DIR}/pipeline" python3 - "${CAPTURE_JSON}" <<'PY'
+import sys
+from gen_capture import build_config
+
+config = build_config()
+config.pipeline = "capture_ir"
+config.to_json(sys.argv[1])
+PY
 echo "Set pipeline to capture_ir"
 
 # Enter isolated network namespace (no root, no host impact)
@@ -80,7 +73,7 @@ fi
 # Launch viewer (foreground; server runs in background)
 echo 'Starting stargazer_viewer ...'
 cd ${REPO_DIR}/build
-"${VIEWER_BIN}" "${CAPTURE_JSON}" || true
+"${VIEWER_BIN}" "${CAPTURE_JSON}" -p "${REPO_DIR}/config/parameters_ir.json" || true
 
 # Viewer exited — stop the server
 echo 'Viewer closed. Stopping graph_proc_server ...'

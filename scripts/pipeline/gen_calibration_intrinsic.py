@@ -2,16 +2,8 @@ from __future__ import annotations
 
 import sys
 
+from cameras import COLOR_CAMERAS
 from pipeline import Config, camera_id, config_dict, image_properties, node, pipeline_def, prop, require_output_path, subgraph
-
-
-COLOR_CAMERAS = [
-    {"suffix": 101, "id": 26, "address": "192.168.0.26"},
-    {"suffix": 102, "id": 27, "address": "192.168.0.27"},
-    {"suffix": 103, "id": 28, "address": "192.168.0.28"},
-    {"suffix": 104, "id": 29, "address": "192.168.0.29"},
-    {"suffix": 105, "id": 30, "address": "192.168.0.30"},
-]
 
 
 def playback_color_subgraph() -> dict:

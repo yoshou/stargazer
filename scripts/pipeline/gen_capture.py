@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 
+from cameras import COLOR_CAMERAS, IR_CAPTURE_CAMERAS, PANOPTIC_CAMERAS
 from pipeline import (
     Config,
     camera_id,
@@ -13,17 +14,6 @@ from pipeline import (
     require_output_path,
     subgraph,
 )
-
-
-IR_CAMERAS = list(range(1, 25))
-COLOR_CAMERAS = [
-    {"suffix": 101, "id": 26, "address": "192.168.0.26", "master": True},
-    {"suffix": 102, "id": 27, "address": "192.168.0.27", "master": False},
-    {"suffix": 103, "id": 28, "address": "192.168.0.28", "master": False},
-    {"suffix": 104, "id": 29, "address": "192.168.0.29", "master": False},
-    {"suffix": 105, "id": 30, "address": "192.168.0.30", "master": False},
-]
-PANOPTIC_CAMERAS = ["00_03", "00_06", "00_12", "00_13", "00_23"]
 
 
 def playback_blob_subgraph(
@@ -368,7 +358,7 @@ def make_sync(name: str, *, interval: float, image_inputs: dict, marker_inputs: 
 
 def build_record_ir() -> tuple[str, dict]:
     subgraphs = []
-    for index in IR_CAMERAS:
+    for index in IR_CAPTURE_CAMERAS:
         camera_name = f"camera{index}"
         subgraphs.extend(
             [
@@ -395,10 +385,10 @@ def build_record_ir() -> tuple[str, dict]:
         make_sync(
             "sync",
             interval=11.611,
-            image_inputs={f"camera{index}": node_ref(f"camera{index}_receiver", "decode_jpeg") for index in IR_CAMERAS},
+            image_inputs={f"camera{index}": node_ref(f"camera{index}_receiver", "decode_jpeg") for index in IR_CAPTURE_CAMERAS},
             marker_inputs={
                 f"camera{index}": node_ref(f"camera{index}_receiver", "p2p_tcp_listener_marker")
-                for index in IR_CAMERAS
+                for index in IR_CAPTURE_CAMERAS
             },
         )
     )
@@ -407,7 +397,7 @@ def build_record_ir() -> tuple[str, dict]:
 
 def build_capture_ir() -> tuple[str, dict]:
     subgraphs = []
-    for index in IR_CAMERAS:
+    for index in IR_CAPTURE_CAMERAS:
         camera_name = f"camera{index}"
         subgraphs.extend(
             [
@@ -430,10 +420,10 @@ def build_capture_ir() -> tuple[str, dict]:
         make_sync(
             "sync",
             interval=11.611,
-            image_inputs={f"camera{index}": node_ref(f"camera{index}_receiver", "decode_jpeg") for index in IR_CAMERAS},
+            image_inputs={f"camera{index}": node_ref(f"camera{index}_receiver", "decode_jpeg") for index in IR_CAPTURE_CAMERAS},
             marker_inputs={
                 f"camera{index}": node_ref(f"camera{index}_receiver", "p2p_tcp_listener_marker")
-                for index in IR_CAMERAS
+                for index in IR_CAPTURE_CAMERAS
             },
         )
     )

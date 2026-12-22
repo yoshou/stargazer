@@ -3,20 +3,8 @@ from __future__ import annotations
 import json
 import sys
 
+from cameras import COLOR_CAMERAS, IR_CAPTURE_CAMERAS, IR_PLAYBACK_CAMERAS, PANOPTIC_CAMERAS
 from pipeline import camera_id, collected_properties, image_properties, node, node_ref, pipeline_def, prop, require_output_path, subgraph
-
-
-IR_CAPTURE_CAMERAS = list(range(1, 25))
-IR_PLAYBACK_CAMERAS = list(range(1, 21))
-IR_EXTRA_CAMERAS = list(range(21, 25))
-COLOR_CAMERAS = [
-    {"suffix": 101, "id": 26, "address": "192.168.0.26", "master": True},
-    {"suffix": 102, "id": 27, "address": "192.168.0.27", "master": False},
-    {"suffix": 103, "id": 28, "address": "192.168.0.28", "master": False},
-    {"suffix": 104, "id": 29, "address": "192.168.0.29", "master": False},
-    {"suffix": 105, "id": 30, "address": "192.168.0.30", "master": False},
-]
-PANOPTIC_CAMERAS = ["00_03", "00_06", "00_12", "00_13", "00_23"]
 
 
 def empty_nodes_subgraph(name: str, **kwargs: object) -> dict:
@@ -183,6 +171,13 @@ def contrail_properties() -> list[dict]:
     return [prop("image", source_key="image", target="contrail")]
 
 
+def calibration_properties(indices: list[int]) -> list[dict]:
+    names = [f"camera{index}" for index in indices]
+    return collected_properties(names) + [
+        prop(name, source_key=f"calibrated.{name}", target="pose_camera") for name in names
+    ]
+
+
 def extrinsic_ir_subgraph(name: str, object_map_outputs: list[int], calibration_cameras: list[int]) -> dict:
     primary_cameras = [index for index in calibration_cameras if index <= 20]
     extra_cameras = [index for index in calibration_cameras if index > 20]
@@ -207,7 +202,7 @@ def extrinsic_ir_subgraph(name: str, object_map_outputs: list[int], calibration_
                 "extrinsic_calibration",
                 only_extrinsic=False,
                 robust=True,
-                properties=collected_properties([f"camera{index}" for index in calibration_cameras]),
+                properties=calibration_properties(calibration_cameras),
                 inputs={
                     "calibrate": "calibrate_action",
                     **{f"camera{index}": f"detector_camera{index}" for index in calibration_cameras},
@@ -235,7 +230,7 @@ def extrinsic_color_subgraph() -> dict:
                 "extrinsic_calibration",
                 only_extrinsic=True,
                 robust=False,
-                properties=collected_properties([f"camera{suffix}" for suffix in suffixes]),
+                properties=calibration_properties(suffixes),
                 inputs={
                     **{f"camera{suffix}": f"detector_camera{suffix}" for suffix in suffixes},
                     **{f"camera.camera{suffix}": f"load_camera{suffix}" for suffix in suffixes},
@@ -487,6 +482,7 @@ def build_config() -> dict:
 
 def main(argv: list[str]) -> int:
     output_path = require_output_path(argv)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(build_config(), indent=2) + "\n")
     return 0
 

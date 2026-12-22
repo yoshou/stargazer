@@ -1,8 +1,20 @@
 # Pipeline Configuration Reference
 
-This document describes the JSON format used to configure the stargazer processing pipeline.
-The pipeline configuration file is passed to `stargazer_viewer` or `stargazer_grpc_server` at
-startup.
+The [Python generators](../scripts/pipeline/) define the processing pipelines.
+The viewer and pose stream applications read the generated JSON at startup.
+Shared camera groups live in [cameras.py](../scripts/pipeline/cameras.py), and
+[pipeline.py](../scripts/pipeline/pipeline.py) provides the graph construction helpers.
+
+Run `python3 scripts/pipeline/generate.py` from the repository root to regenerate
+the pipeline files in `config/`. Use `--output-dir PATH` to write them elsewhere.
+With a configured build, `cmake --build build --target stargazer_configs` regenerates
+missing or outdated files. Both workflows leave the camera parameter files untouched.
+
+Make persistent changes in the Python sources. To try a different `pipeline`
+selection locally, edit a copy of the generated JSON and pass its path to the application.
+For a new pipeline file, add `scripts/pipeline/gen_<name>.py` accepting an output
+path and list `/config/<name>.json` in `.gitignore`. Both generation commands
+discover scripts by filename.
 
 ---
 
@@ -171,7 +183,7 @@ Properties expose node state to the viewer UI.
 
 ### Example 1 — Basic Blob Playback (`capture.json`)
 
-The `playback_subgraph` template in `config/capture.json` demonstrates the simplest
+The `playback_subgraph` template in [gen_capture.py](../scripts/pipeline/gen_capture.py) demonstrates the simplest
 source-to-display chain: read a blob from SQLite, decode it as JPEG, and expose the
 image as a UI property.
 
@@ -219,7 +231,7 @@ Key points:
 
 ### Example 2 — DUSt3R Calibration with Subgraph Inheritance (`calibration_dust3r.json`)
 
-`config/calibration_dust3r.json` shows how the `extends` mechanism creates per-camera
+[calibration_3r.py](../scripts/pipeline/calibration_3r.py) shows how the `extends` mechanism creates per-camera
 subgraph instances from a single template.
 
 ```json
@@ -282,7 +294,7 @@ The parent calibration subgraph then wires five camera instances into a single
     "camera.camera105": "load_camera105",
     "estimate":         "estimate_action"
   },
-  "model_path": "../models/dust3r_512x288.onnx"
+  "model_path": "../models/dust3r/dust3r_512x288.onnx"
 }
 ```
 
@@ -296,9 +308,9 @@ Key points:
 
 ### Example 3 — Multi-Camera 3D Reconstruction (`reconstruction_image.json`)
 
-`config/reconstruction_image.json` shows the full reconstruction pipeline.  Per-camera
-subgraph instances are each wired to an `epipolar_reconstruct_node` (or one of the
-neural-network variants) after time-synchronisation.
+[gen_reconstruction_image.py](../scripts/pipeline/gen_reconstruction_image.py)
+defines the image reconstruction pipelines. The VoxelPose and MVPose pipelines
+synchronise the per-camera images before reconstruction.
 
 The `playback_color_subgraph` template provides the source and display nodes for each camera.
 A camera-specific override only changes `topic_name` on `load_blob` and the `db_path`

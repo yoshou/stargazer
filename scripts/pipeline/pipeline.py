@@ -185,6 +185,22 @@ def collected_properties(names: Iterable[str]) -> list[JsonDict]:
     ]
 
 
+def pose_properties(camera_names: Iterable[str]) -> list[JsonDict]:
+    return [
+        prop("axis", source_key="axis", target="pose_axis"),
+        *(prop(name, source_key=f"camera.{name}", target="pose_camera") for name in camera_names),
+    ]
+
+
+def marker_property(source: str) -> JsonDict:
+    return node(
+        "marker_property",
+        "marker_property",
+        inputs={"default": source},
+        properties=[prop("markers", source_key="markers", target="pose_markers")],
+    )
+
+
 @dataclass(slots=True)
 class Property:
     id: str
