@@ -92,15 +92,14 @@ def ir_cluster_subgraph(name: str, *, master: bool) -> dict:
     ]
     if master:
         prefix_nodes = [node("libcamera_capture", "libcamera_capture")]
-        sync_nodes = [node("broadcast_talker", "broadcast_talker", inputs={"default": "timestamp"}, address="192.168.0.255", port=40000)]
+        sync_nodes = [node("broadcast_talker", "broadcast_talker", inputs={"default": "timestamp"}, endpoint_address="192.168.0.255", endpoint_port=40000)]
     else:
         prefix_nodes = [
-            node("video_time_sync_control", "video_time_sync_control", gain=0.1, interval=11.111111, max_interval=12.5, min_interval=10.0),
+            node("video_time_sync_control", "video_time_sync_control", inputs={"default": "timestamp", "ref": "broadcast_listener"}, gain=0.1, interval=11.111111, max_interval=12.5, min_interval=10.0),
             node("libcamera_capture", "libcamera_capture", inputs={"interval": "video_time_sync_control"}),
         ]
         sync_nodes = [
-            node("broadcast_listener", "broadcast_listener", address="192.168.0.1", port=40000),
-            node("video_time_sync_control_update", "video_time_sync_control", inputs={"default": "timestamp", "ref": "broadcast_listener"}, gain=0.1, interval=11.111111, max_interval=12.5, min_interval=10.0),
+            node("broadcast_listener", "broadcast_listener", endpoint_address="192.168.0.1", endpoint_port=40000),
         ]
     tail_nodes = [
         node("scale", "scale", inputs={"default": "fifo"}, alpha=1.1, beta=0),
@@ -116,7 +115,7 @@ def ir_cluster_subgraph(name: str, *, master: bool) -> dict:
         node("fast_blob_detector", "fast_blob_detector", inputs={"default": "fifo_marker"}, min_dist_between_blobs=1, step_threshold=5, min_threshold=50, max_threshold=100, min_area=6, max_area=1000, min_circularity=0.8),
         node("p2p_tcp_talker_marker", "p2p_tcp_talker", inputs={"default": "fast_blob_detector"}),
     ]
-    return subgraph(name, height=616, width=820, fps=90, stream="infrared", format="Y8_UINT", exposure=5000, gain=10, emitter_enabled=True, deploy_port=31400, nodes=prefix_nodes + common_nodes + sync_nodes + tail_nodes, outputs=["p2p_tcp_talker_image", "p2p_tcp_talker_marker"])
+    return subgraph(name, height=616, width=820, fps=90, stream="INFRARED", format="Y8_UINT", exposure=5000, gain=10, emitter_enabled=True, deploy_port=31400, nodes=prefix_nodes + common_nodes + sync_nodes + tail_nodes, outputs=["p2p_tcp_talker_image", "p2p_tcp_talker_marker"])
 
 
 def ir_receiver_subgraph() -> dict:
@@ -140,18 +139,17 @@ def color_cluster_subgraph(name: str, *, master: bool) -> dict:
     common_nodes = [node("fifo", "fifo", inputs={"default": "libcamera_capture"}), node("timestamp", "timestamp", inputs={"default": "fifo"})]
     if master:
         prefix_nodes = [node("libcamera_capture", "libcamera_capture")]
-        sync_nodes = [node("broadcast_talker", "broadcast_talker", inputs={"default": "timestamp"}, address="192.168.0.255", port=40000)]
+        sync_nodes = [node("broadcast_talker", "broadcast_talker", inputs={"default": "timestamp"}, endpoint_address="192.168.0.255", endpoint_port=40001)]
     else:
         prefix_nodes = [
-            node("video_time_sync_control", "video_time_sync_control", gain=0.05, interval=33.333333, max_interval=50.0, min_interval=25.0),
+            node("video_time_sync_control", "video_time_sync_control", inputs={"default": "timestamp", "ref": "broadcast_listener"}, gain=0.05, interval=33.333333, max_interval=50.0, min_interval=25.0),
             node("libcamera_capture", "libcamera_capture", inputs={"interval": "video_time_sync_control"}),
         ]
         sync_nodes = [
-            node("broadcast_listener", "broadcast_listener", address="192.168.0.1", port=40000),
-            node("video_time_sync_control_update", "video_time_sync_control", inputs={"default": "timestamp", "ref": "broadcast_listener"}, gain=0.05, interval=33.333333, max_interval=50.0, min_interval=25.0),
+            node("broadcast_listener", "broadcast_listener", endpoint_address="192.168.0.26", endpoint_port=40001),
         ]
     tail_nodes = [
-        node("resize", "resize", inputs={"default": "fifo"}),
+        node("resize", "resize", inputs={"default": "fifo"}, width=960, height=540),
         node("fifo_image", "fifo", inputs={"default": "resize"}),
         node("encode_jpeg", "encode_jpeg", inputs={"default": "fifo_image"}),
         node("p2p_tcp_talker_image", "p2p_tcp_talker", inputs={"default": "encode_jpeg"}),
@@ -159,7 +157,7 @@ def color_cluster_subgraph(name: str, *, master: bool) -> dict:
         node("detect_circle_grid", "detect_circle_grid", inputs={"default": "fifo_marker"}, min_threshold=150, max_threshold=200, threshold_step=20, min_dist_between_blobs=3.0, min_area=5.0, max_area=100.0, filter_by_area=True, min_circularity=0.5, max_circularity=1.0, filter_by_circularity=True, filter_by_inertia=False, filter_by_convexity=False, blob_color=0, filter_by_color=True),
         node("p2p_tcp_talker_marker", "p2p_tcp_talker", inputs={"default": "detect_circle_grid"}),
     ]
-    return subgraph(name, height=1296, width=2304, fps=30, stream="color", format="R8G8B8_UINT", exposure=7000, gain=10, emitter_enabled=False, resize_width=960, resize_height=540, deploy_port=31400, nodes=prefix_nodes + common_nodes + sync_nodes + tail_nodes, outputs=["p2p_tcp_talker_image", "p2p_tcp_talker_marker"])
+    return subgraph(name, height=1296, width=2304, fps=30, stream="COLOR", format="R8G8B8_UINT", exposure=7000, gain=10, emitter_enabled=False, deploy_port=31400, nodes=prefix_nodes + common_nodes + sync_nodes + tail_nodes, outputs=["p2p_tcp_talker_image", "p2p_tcp_talker_marker"])
 
 
 def color_receiver_subgraph() -> dict:
@@ -395,8 +393,8 @@ def capture_color_cameras_subgraph() -> dict:
         subgraph(
             "sync",
             nodes=[
-                node("approximate_time_sync_images", "approximate_time_sync", interval=11.6, inputs={f"camera{camera['suffix']}": node_ref(f"camera{camera['suffix']}_receiver", "decode_jpeg") for camera in COLOR_CAMERAS}),
-                node("approximate_time_sync_markers", "approximate_time_sync", interval=11.6, inputs={f"camera{camera['suffix']}": node_ref(f"camera{camera['suffix']}_receiver", "p2p_tcp_listener_marker") for camera in COLOR_CAMERAS}),
+                node("approximate_time_sync_images", "approximate_time_sync", interval=33.833, inputs={f"camera{camera['suffix']}": node_ref(f"camera{camera['suffix']}_receiver", "decode_jpeg") for camera in COLOR_CAMERAS}),
+                node("approximate_time_sync_markers", "approximate_time_sync", interval=33.833, inputs={f"camera{camera['suffix']}": node_ref(f"camera{camera['suffix']}_receiver", "p2p_tcp_listener_marker") for camera in COLOR_CAMERAS}),
             ],
         )
     )
@@ -412,8 +410,8 @@ def record_color_cameras_subgraph() -> dict:
         subgraph(
             "sync",
             nodes=[
-                node("approximate_time_sync_images", "approximate_time_sync", interval=11.6, inputs={f"camera{camera['suffix']}": node_ref(f"camera{camera['suffix']}_receiver", "decode_jpeg") for camera in COLOR_CAMERAS}),
-                node("approximate_time_sync_markers", "approximate_time_sync", interval=11.6, inputs={f"camera{camera['suffix']}": node_ref(f"camera{camera['suffix']}_receiver", "p2p_tcp_listener_marker") for camera in COLOR_CAMERAS}),
+                node("approximate_time_sync_images", "approximate_time_sync", interval=33.833, inputs={f"camera{camera['suffix']}": node_ref(f"camera{camera['suffix']}_receiver", "decode_jpeg") for camera in COLOR_CAMERAS}),
+                node("approximate_time_sync_markers", "approximate_time_sync", interval=33.833, inputs={f"camera{camera['suffix']}": node_ref(f"camera{camera['suffix']}_receiver", "p2p_tcp_listener_marker") for camera in COLOR_CAMERAS}),
             ],
         )
     )

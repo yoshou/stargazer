@@ -158,8 +158,8 @@
           "inputs": {
             "default": "timestamp"
           },
-          "address": "192.168.0.255",
-          "port": 40000
+          "endpoint_address": "192.168.0.255",
+          "endpoint_port": 40000
         },
         {
           "name": "scale",
@@ -270,7 +270,7 @@
       "height": 616,
       "width": 820,
       "fps": 90,
-      "stream": "infrared",
+      "stream": "INFRARED",
       "format": "Y8_UINT",
       "exposure": 5000,
       "gain": 10,
@@ -283,6 +283,10 @@
         {
           "name": "video_time_sync_control",
           "type": "video_time_sync_control",
+          "inputs": {
+            "default": "timestamp",
+            "ref": "broadcast_listener"
+          },
           "gain": 0.1,
           "interval": 11.111111,
           "max_interval": 12.5,
@@ -312,20 +316,8 @@
         {
           "name": "broadcast_listener",
           "type": "broadcast_listener",
-          "address": "192.168.0.1",
-          "port": 40000
-        },
-        {
-          "name": "video_time_sync_control_update",
-          "type": "video_time_sync_control",
-          "inputs": {
-            "default": "timestamp",
-            "ref": "broadcast_listener"
-          },
-          "gain": 0.1,
-          "interval": 11.111111,
-          "max_interval": 12.5,
-          "min_interval": 10.0
+          "endpoint_address": "192.168.0.1",
+          "endpoint_port": 40000
         },
         {
           "name": "scale",
@@ -436,7 +428,7 @@
       "height": 616,
       "width": 820,
       "fps": 90,
-      "stream": "infrared",
+      "stream": "INFRARED",
       "format": "Y8_UINT",
       "exposure": 5000,
       "gain": 10,
@@ -497,15 +489,17 @@
           "inputs": {
             "default": "timestamp"
           },
-          "address": "192.168.0.255",
-          "port": 40000
+          "endpoint_address": "192.168.0.255",
+          "endpoint_port": 40001
         },
         {
           "name": "resize",
           "type": "resize",
           "inputs": {
             "default": "fifo"
-          }
+          },
+          "width": 960,
+          "height": 540
         },
         {
           "name": "fifo_image",
@@ -571,13 +565,11 @@
       "height": 1296,
       "width": 2304,
       "fps": 30,
-      "stream": "color",
+      "stream": "COLOR",
       "format": "R8G8B8_UINT",
       "exposure": 7000,
       "gain": 10,
       "emitter_enabled": false,
-      "resize_width": 960,
-      "resize_height": 540,
       "deploy_port": 31400
     },
     {
@@ -586,6 +578,10 @@
         {
           "name": "video_time_sync_control",
           "type": "video_time_sync_control",
+          "inputs": {
+            "default": "timestamp",
+            "ref": "broadcast_listener"
+          },
           "gain": 0.05,
           "interval": 33.333333,
           "max_interval": 50.0,
@@ -615,27 +611,17 @@
         {
           "name": "broadcast_listener",
           "type": "broadcast_listener",
-          "address": "192.168.0.1",
-          "port": 40000
-        },
-        {
-          "name": "video_time_sync_control_update",
-          "type": "video_time_sync_control",
-          "inputs": {
-            "default": "timestamp",
-            "ref": "broadcast_listener"
-          },
-          "gain": 0.05,
-          "interval": 33.333333,
-          "max_interval": 50.0,
-          "min_interval": 25.0
+          "endpoint_address": "192.168.0.26",
+          "endpoint_port": 40001
         },
         {
           "name": "resize",
           "type": "resize",
           "inputs": {
             "default": "fifo"
-          }
+          },
+          "width": 960,
+          "height": 540
         },
         {
           "name": "fifo_image",
@@ -701,13 +687,11 @@
       "height": 1296,
       "width": 2304,
       "fps": 30,
-      "stream": "color",
+      "stream": "COLOR",
       "format": "R8G8B8_UINT",
       "exposure": 7000,
       "gain": 10,
       "emitter_enabled": false,
-      "resize_width": 960,
-      "resize_height": 540,
       "deploy_port": 31400
     },
     {
@@ -1391,7 +1375,7 @@
                 "camera104": "camera104_receiver/decode_jpeg",
                 "camera105": "camera105_receiver/decode_jpeg"
               },
-              "interval": 11.6
+              "interval": 33.833
             },
             {
               "name": "approximate_time_sync_markers",
@@ -1403,7 +1387,7 @@
                 "camera104": "camera104_receiver/p2p_tcp_listener_marker",
                 "camera105": "camera105_receiver/p2p_tcp_listener_marker"
               },
-              "interval": 11.6
+              "interval": 33.833
             }
           ]
         }
@@ -3022,7 +3006,7 @@
                 "camera104": "camera104_receiver/decode_jpeg",
                 "camera105": "camera105_receiver/decode_jpeg"
               },
-              "interval": 11.6
+              "interval": 33.833
             },
             {
               "name": "approximate_time_sync_markers",
@@ -3034,7 +3018,7 @@
                 "camera104": "camera104_receiver/p2p_tcp_listener_marker",
                 "camera105": "camera105_receiver/p2p_tcp_listener_marker"
               },
-              "interval": 11.6
+              "interval": 33.833
             }
           ]
         }

@@ -60,8 +60,8 @@ def ir_cluster_subgraph(name: str, *, master: bool) -> dict:
                 "broadcast_talker",
                 "broadcast_talker",
                 inputs={"default": "timestamp"},
-                address="192.168.0.255",
-                port=40000,
+                endpoint_address="192.168.0.255",
+                endpoint_port=40000,
             )
         ]
     else:
@@ -69,6 +69,7 @@ def ir_cluster_subgraph(name: str, *, master: bool) -> dict:
             node(
                 "video_time_sync_control",
                 "video_time_sync_control",
+                inputs={"default": "timestamp", "ref": "broadcast_listener"},
                 gain=0.1,
                 interval=11.111111,
                 max_interval=12.5,
@@ -84,17 +85,8 @@ def ir_cluster_subgraph(name: str, *, master: bool) -> dict:
             node(
                 "broadcast_listener",
                 "broadcast_listener",
-                address="192.168.0.1",
-                port=40000,
-            ),
-            node(
-                "video_time_sync_control_update",
-                "video_time_sync_control",
-                inputs={"default": "timestamp", "ref": "broadcast_listener"},
-                gain=0.1,
-                interval=11.111111,
-                max_interval=12.5,
-                min_interval=10.0,
+                endpoint_address="192.168.0.1",
+                endpoint_port=40000,
             ),
         ]
     tail_nodes = [
@@ -144,7 +136,7 @@ def ir_cluster_subgraph(name: str, *, master: bool) -> dict:
         height=616,
         width=820,
         fps=90,
-        stream="infrared",
+        stream="INFRARED",
         format="Y8_UINT",
         exposure=5000,
         gain=10,

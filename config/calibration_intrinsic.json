@@ -456,7 +456,9 @@
           "type": "resize",
           "inputs": {
             "default": "fifo"
-          }
+          },
+          "width": 960,
+          "height": 540
         },
         {
           "name": "fifo_image",
@@ -567,13 +569,11 @@
       "height": 1296,
       "width": 2304,
       "fps": 30,
-      "stream": "color",
+      "stream": "COLOR",
       "format": "R8G8B8_UINT",
       "exposure": 7000,
       "gain": 10,
       "emitter_enabled": false,
-      "resize_width": 960,
-      "resize_height": 540,
       "deploy_port": 31400,
       "endpoint_address": "192.168.0.254",
       "image_port": 50101,
@@ -598,7 +598,9 @@
           "type": "resize",
           "inputs": {
             "default": "fifo"
-          }
+          },
+          "width": 960,
+          "height": 540
         },
         {
           "name": "fifo_image",
@@ -709,13 +711,11 @@
       "height": 1296,
       "width": 2304,
       "fps": 30,
-      "stream": "color",
+      "stream": "COLOR",
       "format": "R8G8B8_UINT",
       "exposure": 7000,
       "gain": 10,
       "emitter_enabled": false,
-      "resize_width": 960,
-      "resize_height": 540,
       "deploy_port": 31400,
       "endpoint_address": "192.168.0.254",
       "image_port": 50101,
@@ -740,7 +740,9 @@
           "type": "resize",
           "inputs": {
             "default": "fifo"
-          }
+          },
+          "width": 960,
+          "height": 540
         },
         {
           "name": "fifo_image",
@@ -851,13 +853,11 @@
       "height": 1296,
       "width": 2304,
       "fps": 30,
-      "stream": "color",
+      "stream": "COLOR",
       "format": "R8G8B8_UINT",
       "exposure": 7000,
       "gain": 10,
       "emitter_enabled": false,
-      "resize_width": 960,
-      "resize_height": 540,
       "deploy_port": 31400,
       "endpoint_address": "192.168.0.254",
       "image_port": 50101,
@@ -882,7 +882,9 @@
           "type": "resize",
           "inputs": {
             "default": "fifo"
-          }
+          },
+          "width": 960,
+          "height": 540
         },
         {
           "name": "fifo_image",
@@ -993,13 +995,11 @@
       "height": 1296,
       "width": 2304,
       "fps": 30,
-      "stream": "color",
+      "stream": "COLOR",
       "format": "R8G8B8_UINT",
       "exposure": 7000,
       "gain": 10,
       "emitter_enabled": false,
-      "resize_width": 960,
-      "resize_height": 540,
       "deploy_port": 31400,
       "endpoint_address": "192.168.0.254",
       "image_port": 50101,
@@ -1024,7 +1024,9 @@
           "type": "resize",
           "inputs": {
             "default": "fifo"
-          }
+          },
+          "width": 960,
+          "height": 540
         },
         {
           "name": "fifo_image",
@@ -1135,13 +1137,11 @@
       "height": 1296,
       "width": 2304,
       "fps": 30,
-      "stream": "color",
+      "stream": "COLOR",
       "format": "R8G8B8_UINT",
       "exposure": 7000,
       "gain": 10,
       "emitter_enabled": false,
-      "resize_width": 960,
-      "resize_height": 540,
       "deploy_port": 31400,
       "endpoint_address": "192.168.0.254",
       "image_port": 50101,

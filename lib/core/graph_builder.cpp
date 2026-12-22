@@ -119,9 +119,9 @@ void build_graph_from_json(const std::vector<node_def>& nodes,
       }
       case node_type::broadcast_talker: {
         auto n = std::make_shared<broadcast_talker_node>();
-        if (node.contains_param("address") && node.contains_param("port")) {
-          const auto address = node.get_param<std::string>("address");
-          const auto port = static_cast<uint16_t>(node.get_param<std::int64_t>("port"));
+        if (node.contains_param("endpoint_address") && node.contains_param("endpoint_port")) {
+          const auto address = node.get_param<std::string>("endpoint_address");
+          const auto port = static_cast<uint16_t>(node.get_param<std::int64_t>("endpoint_port"));
           n->set_endpoint(address, port);
         }
         graph_node = n;
@@ -129,9 +129,9 @@ void build_graph_from_json(const std::vector<node_def>& nodes,
       }
       case node_type::broadcast_listener: {
         auto n = std::make_shared<broadcast_listener_node>();
-        if (node.contains_param("address") && node.contains_param("port")) {
-          const auto address = node.get_param<std::string>("address");
-          const auto port = static_cast<uint16_t>(node.get_param<std::int64_t>("port"));
+        if (node.contains_param("endpoint_address") && node.contains_param("endpoint_port")) {
+          const auto address = node.get_param<std::string>("endpoint_address");
+          const auto port = static_cast<uint16_t>(node.get_param<std::int64_t>("endpoint_port"));
           n->set_endpoint(address, port);
         }
         graph_node = n;

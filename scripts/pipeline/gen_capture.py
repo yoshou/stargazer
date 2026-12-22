@@ -103,8 +103,8 @@ def ir_cluster_subgraph(name: str, *, master: bool) -> dict:
                 "broadcast_talker",
                 "broadcast_talker",
                 inputs={"default": "timestamp"},
-                address="192.168.0.255",
-                port=40000,
+                endpoint_address="192.168.0.255",
+                endpoint_port=40000,
             )
         ]
     else:
@@ -112,6 +112,7 @@ def ir_cluster_subgraph(name: str, *, master: bool) -> dict:
             node(
                 "video_time_sync_control",
                 "video_time_sync_control",
+                inputs={"default": "timestamp", "ref": "broadcast_listener"},
                 gain=0.1,
                 interval=11.111111,
                 max_interval=12.5,
@@ -127,17 +128,8 @@ def ir_cluster_subgraph(name: str, *, master: bool) -> dict:
             node(
                 "broadcast_listener",
                 "broadcast_listener",
-                address="192.168.0.1",
-                port=40000,
-            ),
-            node(
-                "video_time_sync_control_update",
-                "video_time_sync_control",
-                inputs={"default": "timestamp", "ref": "broadcast_listener"},
-                gain=0.1,
-                interval=11.111111,
-                max_interval=12.5,
-                min_interval=10.0,
+                endpoint_address="192.168.0.1",
+                endpoint_port=40000,
             ),
         ]
     tail_nodes = [
@@ -187,7 +179,7 @@ def ir_cluster_subgraph(name: str, *, master: bool) -> dict:
         height=616,
         width=820,
         fps=90,
-        stream="infrared",
+        stream="INFRARED",
         format="Y8_UINT",
         exposure=5000,
         gain=10,
@@ -210,8 +202,8 @@ def color_cluster_subgraph(name: str, *, master: bool) -> dict:
                 "broadcast_talker",
                 "broadcast_talker",
                 inputs={"default": "timestamp"},
-                address="192.168.0.255",
-                port=40000,
+                endpoint_address="192.168.0.255",
+                endpoint_port=40001,
             )
         ]
     else:
@@ -219,6 +211,7 @@ def color_cluster_subgraph(name: str, *, master: bool) -> dict:
             node(
                 "video_time_sync_control",
                 "video_time_sync_control",
+                inputs={"default": "timestamp", "ref": "broadcast_listener"},
                 gain=0.05,
                 interval=33.333333,
                 max_interval=50.0,
@@ -234,21 +227,12 @@ def color_cluster_subgraph(name: str, *, master: bool) -> dict:
             node(
                 "broadcast_listener",
                 "broadcast_listener",
-                address="192.168.0.1",
-                port=40000,
-            ),
-            node(
-                "video_time_sync_control_update",
-                "video_time_sync_control",
-                inputs={"default": "timestamp", "ref": "broadcast_listener"},
-                gain=0.05,
-                interval=33.333333,
-                max_interval=50.0,
-                min_interval=25.0,
+                endpoint_address="192.168.0.26",
+                endpoint_port=40001,
             ),
         ]
     tail_nodes = [
-        node("resize", "resize", inputs={"default": "fifo"}),
+        node("resize", "resize", inputs={"default": "fifo"}, width=960, height=540),
         node("fifo_image", "fifo", inputs={"default": "resize"}),
         node("encode_jpeg", "encode_jpeg", inputs={"default": "fifo_image"}),
         node("p2p_tcp_talker_image", "p2p_tcp_talker", inputs={"default": "encode_jpeg"}),
@@ -279,13 +263,11 @@ def color_cluster_subgraph(name: str, *, master: bool) -> dict:
         height=1296,
         width=2304,
         fps=30,
-        stream="color",
+        stream="COLOR",
         format="R8G8B8_UINT",
         exposure=7000,
         gain=10,
         emitter_enabled=False,
-        resize_width=960,
-        resize_height=540,
         deploy_port=31400,
         nodes=prefix_nodes + common_nodes + sync_nodes + tail_nodes,
         outputs=["p2p_tcp_talker_image", "p2p_tcp_talker_marker"],
@@ -509,7 +491,7 @@ def build_record_color() -> tuple[str, dict]:
     subgraphs.append(
         make_sync(
             "sync",
-            interval=11.6,
+            interval=33.833,
             image_inputs={
                 f"camera{camera['suffix']}": node_ref(f"camera{camera['suffix']}_receiver", "decode_jpeg")
                 for camera in COLOR_CAMERAS
@@ -547,7 +529,7 @@ def build_capture_color() -> tuple[str, dict]:
     subgraphs.append(
         make_sync(
             "sync",
-            interval=11.6,
+            interval=33.833,
             image_inputs={
                 f"camera{camera['suffix']}": node_ref(f"camera{camera['suffix']}_receiver", "decode_jpeg")
                 for camera in COLOR_CAMERAS
