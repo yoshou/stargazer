@@ -4,71 +4,12 @@
 #include <spdlog/spdlog.h>
 
 #include <array>
-#include <cassert>
-#include <numeric>
+#include <cstdlib>
+#include <filesystem>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
-
-#if defined(USE_CUDA)
-#include <cuda_runtime.h>
-#define GPU_SAFE_CALL(func)                                                                        \
-  do {                                                                                             \
-    cudaError_t err = (func);                                                                      \
-    if (err != cudaSuccess) {                                                                      \
-      fprintf(stderr, "[Error] %s (error code: %d) at %s line %d\n", cudaGetErrorString(err), err, \
-              __FILE__, __LINE__);                                                                 \
-      exit(err);                                                                                   \
-    }                                                                                              \
-  } while (0)
-#else
-#include <hip/hip_runtime.h>
-#define GPU_SAFE_CALL(func)                                                                       \
-  do {                                                                                            \
-    hipError_t err = (func);                                                                      \
-    if (err != hipSuccess) {                                                                      \
-      fprintf(stderr, "[Error] %s (error code: %d) at %s line %d\n", hipGetErrorString(err), err, \
-              __FILE__, __LINE__);                                                                \
-      exit(err);                                                                                  \
-    }                                                                                             \
-  } while (0)
-#endif
-
-namespace {
-
-template <typename T>
-static void gpu_malloc(T** ptr, size_t count) {
-#if defined(USE_CUDA)
-  GPU_SAFE_CALL(cudaMalloc(ptr, count * sizeof(T)));
-#else
-  GPU_SAFE_CALL(hipMalloc(ptr, count * sizeof(T)));
-#endif
-}
-
-static void gpu_free(void* ptr) {
-#if defined(USE_CUDA)
-  GPU_SAFE_CALL(cudaFree(ptr));
-#else
-  GPU_SAFE_CALL(hipFree(ptr));
-#endif
-}
-
-static void htod(void* dst, const void* src, size_t bytes) {
-#if defined(USE_CUDA)
-  GPU_SAFE_CALL(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
-#else
-  GPU_SAFE_CALL(hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice));
-#endif
-}
-
-static void dtoh(void* dst, const void* src, size_t bytes) {
-#if defined(USE_CUDA)
-  GPU_SAFE_CALL(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost));
-#else
-  GPU_SAFE_CALL(hipMemcpy(dst, src, bytes, hipMemcpyDeviceToHost));
-#endif
-}
-
-}  // namespace
+#include <stdexcept>
+#include <unordered_map>
 
 namespace stargazer::dust3r {
 
@@ -127,139 +68,101 @@ std::vector<float> preprocess_image(const cv::Mat& bgr) {
 struct dust3r_inference::impl {
   Ort::Env env{ORT_LOGGING_LEVEL_WARNING};
   Ort::Session session{nullptr};
-  Ort::IoBinding io_binding{nullptr};
 
-#if defined(USE_CUDA)
-  Ort::MemoryInfo device_mem_info{"Cuda", OrtDeviceAllocator, 0, OrtMemTypeDefault};
-#else
-  Ort::MemoryInfo device_mem_info{"Hip", OrtDeviceAllocator, 0, OrtMemTypeDefault};
+  static Ort::SessionOptions session_options() {
+    Ort::SessionOptions options;
+    options.SetIntraOpNumThreads(4);
+    options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
+    return options;
+  }
+
+#if !defined(USE_CUDA)
+  static std::string model_cache_dir() {
+    // MIGraphX keys compiled models by graph, device architecture and input shapes.
+    std::filesystem::path path;
+    if (const char* cache = std::getenv("XDG_CACHE_HOME"); cache && *cache) {
+      path = cache;
+    } else if (const char* home = std::getenv("HOME"); home && *home) {
+      path = std::filesystem::path(home) / ".cache";
+    } else {
+      return {};
+    }
+    path /= "stargazer/migraphx";
+    std::error_code error;
+    std::filesystem::create_directories(path, error);
+    return error ? std::string{} : path.string();
+  }
 #endif
 
-  static constexpr int64_t batch = 1;
-  static constexpr int64_t ch = 3;
-  static constexpr int64_t H = ONNX_H;
-  static constexpr int64_t W = ONNX_W;
-
-  static constexpr size_t img_elems = batch * ch * H * W;
-  static constexpr size_t pts3d_elems = batch * H * W * 3;
-  static constexpr size_t conf_elems = batch * H * W;
-
-  float* d_img1 = nullptr;
-  float* d_img2 = nullptr;
-  float* d_pts3d_1 = nullptr;
-  float* d_conf_1 = nullptr;
-  float* d_pts3d_2 = nullptr;
-  float* d_conf_2 = nullptr;
-
-  impl(const std::string& model_path) {
-    Ort::SessionOptions session_options;
-    session_options.SetIntraOpNumThreads(4);
-    session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
-
-#if defined(USE_CUDA)
+  explicit impl(const std::string& model_path) {
     try {
+      auto options = session_options();
+#if defined(USE_CUDA)
       OrtCUDAProviderOptions cuda_options{};
       cuda_options.device_id = 0;
       cuda_options.arena_extend_strategy = 1;
       cuda_options.gpu_mem_limit = 4ULL * 1024 * 1024 * 1024;
       cuda_options.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchExhaustive;
       cuda_options.do_copy_in_default_stream = 1;
-      session_options.AppendExecutionProvider_CUDA(cuda_options);
-    } catch (const Ort::Exception& e) {
-      spdlog::warn("DUSt3R: CUDA EP not available: {}", e.what());
-    }
+      options.AppendExecutionProvider_CUDA(cuda_options);
 #else
-    try {
-      OrtMIGraphXProviderOptions mgx{};
-      mgx.device_id = 0;
-      mgx.migraphx_arena_extend_strategy = 1;
-      mgx.migraphx_mem_limit = 4ULL * 1024 * 1024 * 1024;
-      session_options.AppendExecutionProvider_MIGraphX(mgx);
-    } catch (const Ort::Exception& e) {
-      spdlog::warn("DUSt3R: MIGraphX EP not available: {}", e.what());
-    }
+      // The legacy options struct in ORT 1.23 serializes the empty cache path as two quotes.
+      std::unordered_map<std::string, std::string> mgx{
+          {"device_id", "0"},
+          {"migraphx_arena_extend_strategy", "kSameAsRequested"},
+          {"migraphx_mem_limit", std::to_string(4ULL * 1024 * 1024 * 1024)}};
+      if (auto cache = model_cache_dir(); !cache.empty()) {
+        mgx.emplace("migraphx_model_cache_dir", cache);
+      }
+      options.AppendExecutionProvider("MIGraphX", mgx);
 #endif
-
-    session = Ort::Session(env, model_path.c_str(), session_options);
-    io_binding = Ort::IoBinding(session);
-
-    gpu_malloc(&d_img1, img_elems);
-    gpu_malloc(&d_img2, img_elems);
-    gpu_malloc(&d_pts3d_1, pts3d_elems);
-    gpu_malloc(&d_conf_1, conf_elems);
-    gpu_malloc(&d_pts3d_2, pts3d_elems);
-    gpu_malloc(&d_conf_2, conf_elems);
-  }
-
-  ~impl() {
-    gpu_free(d_img1);
-    gpu_free(d_img2);
-    gpu_free(d_pts3d_1);
-    gpu_free(d_conf_1);
-    gpu_free(d_pts3d_2);
-    gpu_free(d_conf_2);
+      session = Ort::Session(env, model_path.c_str(), options);
+      spdlog::info("DUSt3R: GPU session initialized");
+    } catch (const Ort::Exception& e) {
+      // Session creation can fail even if the provider registered successfully.
+      spdlog::warn("DUSt3R: GPU initialization failed, retrying on CPU: {}", e.what());
+      session = Ort::Session(env, model_path.c_str(), session_options());
+      spdlog::info("DUSt3R: CPU session initialized");
+    }
   }
 
   inference_result run(const std::vector<float>& img1_nchw, const std::vector<float>& img2_nchw) {
-    assert(img1_nchw.size() == img_elems);
-    assert(img2_nchw.size() == img_elems);
-
-    htod(d_img1, img1_nchw.data(), img_elems * sizeof(float));
-    htod(d_img2, img2_nchw.data(), img_elems * sizeof(float));
-
-    io_binding.ClearBoundInputs();
-    io_binding.ClearBoundOutputs();
-
-    const std::array<int64_t, 4> img_dims{batch, ch, H, W};
-    const std::array<int64_t, 4> pts3d_dims{batch, H, W, 3};
-    const std::array<int64_t, 3> conf_dims{batch, H, W};
-
-    {
-      auto t1 = Ort::Value::CreateTensor<float>(device_mem_info, d_img1, img_elems, img_dims.data(),
-                                                img_dims.size());
-      io_binding.BindInput("img1", t1);
-
-      auto t2 = Ort::Value::CreateTensor<float>(device_mem_info, d_img2, img_elems, img_dims.data(),
-                                                img_dims.size());
-      io_binding.BindInput("img2", t2);
+    constexpr size_t pixels = ONNX_H * ONNX_W;
+    if (img1_nchw.size() != 3 * pixels || img2_nchw.size() != 3 * pixels) {
+      throw std::invalid_argument("DUSt3R: invalid preprocessed image shape");
     }
 
-    {
-      auto p1 = Ort::Value::CreateTensor<float>(device_mem_info, d_pts3d_1, pts3d_elems,
-                                                pts3d_dims.data(), pts3d_dims.size());
-      io_binding.BindOutput("pts3d_1", p1);
-
-      auto c1 = Ort::Value::CreateTensor<float>(device_mem_info, d_conf_1, conf_elems,
-                                                conf_dims.data(), conf_dims.size());
-      io_binding.BindOutput("conf_1", c1);
-
-      auto p2 = Ort::Value::CreateTensor<float>(device_mem_info, d_pts3d_2, pts3d_elems,
-                                                pts3d_dims.data(), pts3d_dims.size());
-      io_binding.BindOutput("pts3d_2", p2);
-
-      auto c2 = Ort::Value::CreateTensor<float>(device_mem_info, d_conf_2, conf_elems,
-                                                conf_dims.data(), conf_dims.size());
-      io_binding.BindOutput("conf_2", c2);
-    }
-
-    io_binding.SynchronizeInputs();
-    session.Run(Ort::RunOptions{nullptr}, io_binding);
-    io_binding.SynchronizeOutputs();
+    // Both endpoints are host vectors. Let ORT handle transfers for the active provider.
+    auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    constexpr std::array<int64_t, 4> image_shape{1, 3, ONNX_H, ONNX_W};
+    constexpr std::array<int64_t, 4> points_shape{1, ONNX_H, ONNX_W, 3};
+    constexpr std::array<int64_t, 3> confidence_shape{1, ONNX_H, ONNX_W};
+    const auto input = [&](const std::vector<float>& image) {
+      return Ort::Value::CreateTensor<float>(memory, const_cast<float*>(image.data()), image.size(),
+                                             image_shape.data(), image_shape.size());
+    };
+    const auto output = [&](std::vector<float>& data, const auto& shape) {
+      return Ort::Value::CreateTensor<float>(memory, data.data(), data.size(), shape.data(),
+                                             shape.size());
+    };
 
     inference_result result;
-    result.pts3d_1.resize(pts3d_elems);
-    result.conf_1.resize(conf_elems);
-    result.pts3d_2.resize(pts3d_elems);
-    result.conf_2.resize(conf_elems);
-
-    dtoh(result.pts3d_1.data(), d_pts3d_1, pts3d_elems * sizeof(float));
-    dtoh(result.conf_1.data(), d_conf_1, conf_elems * sizeof(float));
-    dtoh(result.pts3d_2.data(), d_pts3d_2, pts3d_elems * sizeof(float));
-    dtoh(result.conf_2.data(), d_conf_2, conf_elems * sizeof(float));
-
+    result.pts3d_1.resize(3 * pixels);
+    result.conf_1.resize(pixels);
+    result.pts3d_2.resize(3 * pixels);
+    result.conf_2.resize(pixels);
+    const char* input_names[] = {"img1", "img2"};
+    const char* output_names[] = {"pts3d_1", "conf_1", "pts3d_2", "conf_2"};
+    std::array<Ort::Value, 2> inputs{input(img1_nchw), input(img2_nchw)};
+    std::array<Ort::Value, 4> outputs{
+        output(result.pts3d_1, points_shape), output(result.conf_1, confidence_shape),
+        output(result.pts3d_2, points_shape), output(result.conf_2, confidence_shape)};
+    session.Run(Ort::RunOptions{nullptr}, input_names, inputs.data(), inputs.size(), output_names,
+                outputs.data(), outputs.size());
     return result;
   }
 };
+
 dust3r_inference::dust3r_inference(const std::string& model_path)
     : pimpl_(std::make_unique<impl>(model_path)) {}
 

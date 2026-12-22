@@ -257,34 +257,23 @@ target_compile_definitions(stargazer_dust3r
     $<$<BOOL:${ENABLE_CUDA}>:USE_CUDA>
 )
 
-if (ENABLE_CUDA)
+target_link_libraries(stargazer_dust3r
+    glm::glm
+    Eigen3::Eigen
+    Ceres::ceres
+    gflags::gflags
+    opencv_imgproc
+    opencv_calib3d
+    opencv_flann
+    $<$<BOOL:${ENABLE_ONNXRUNTIME_EXT}>:${ONNXRUNTIME_LIBS}>
+    spdlog::spdlog_header_only
+    cereal::cereal
+)
+
+if (NOT ENABLE_CUDA)
+    # Keep MIGraphX loaded while its process-exit handlers run, even after ORT unloads the EP.
     target_link_libraries(stargazer_dust3r
-        glm::glm
-        Eigen3::Eigen
-        Ceres::ceres
-        gflags::gflags
-        opencv_imgproc
-        opencv_calib3d
-        opencv_flann
-        $<$<BOOL:${ENABLE_ONNXRUNTIME_EXT}>:${ONNXRUNTIME_LIBS}>
-        CUDA::cudart
-        CUDA::cuda_driver
-        spdlog::spdlog_header_only
-        cereal::cereal
-    )
-else()
-    target_link_libraries(stargazer_dust3r
-        glm::glm
-        Eigen3::Eigen
-        Ceres::ceres
-        gflags::gflags
-        opencv_imgproc
-        opencv_calib3d
-        opencv_flann
-        hip::host
-        $<$<BOOL:${ENABLE_ONNXRUNTIME_EXT}>:${ONNXRUNTIME_LIBS}>
-        spdlog::spdlog_header_only
-        cereal::cereal
+        "-Wl,--push-state,--no-as-needed" migraphx::c "-Wl,--pop-state"
     )
 endif()
 

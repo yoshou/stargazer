@@ -48,9 +48,14 @@ target_link_libraries(test_dust3r_inference PRIVATE
     pthread
 )
 
+target_compile_definitions(test_dust3r_inference PRIVATE DUST3R_MODEL_PATH="${DUST3R_ONNX}")
 target_compile_features(test_dust3r_inference PRIVATE cxx_std_20)
 set_target_properties(test_dust3r_inference PROPERTIES CXX_STANDARD 20)
 add_test(NAME test_dust3r_inference COMMAND test_dust3r_inference)
+# Exercise CPU fallback even on GPU hosts. Running the binary directly uses the available GPU.
+set_tests_properties(test_dust3r_inference PROPERTIES
+    ENVIRONMENT "CUDA_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=;ROCR_VISIBLE_DEVICES="
+)
 
 # ---------------------------------------------------------------------------
 # test_dust3r_alignment: Phase-2 alignment verification

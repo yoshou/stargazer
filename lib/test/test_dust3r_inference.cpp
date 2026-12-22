@@ -1,13 +1,13 @@
 #include <gtest/gtest.h>
 
-#include <array>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <numeric>
+#include <stdexcept>
 
 #include "dust3r.hpp"
-
 #include "parameters.hpp"
 
 namespace {
@@ -94,4 +94,24 @@ TEST(DustR3Inference, TC3_PreprocessUsesIntrinsicsAndDistortion) {
   const float diff = mean_abs_diff(base, warped);
   std::cout << "[TC3] mean abs diff = " << diff << "\n";
   EXPECT_GT(diff, 0.005f) << "Preprocess output should react to distortion parameters";
+}
+
+TEST(DustR3Inference, RunsImagePairWithAvailableProvider) {
+  using namespace stargazer::dust3r;
+  dust3r_inference engine(DUST3R_MODEL_PATH);
+  auto first = preprocess_image(make_pattern_image(512, 288));
+  auto second = preprocess_image(make_pattern_image(640, 360));
+  EXPECT_THROW(engine.inference(first, {}), std::invalid_argument);
+  const auto result = engine.inference(first, second);
+  constexpr size_t pixels = ONNX_H * ONNX_W;
+  for (const auto* points : {&result.pts3d_1, &result.pts3d_2}) {
+    ASSERT_EQ(points->size(), 3 * pixels);
+    EXPECT_TRUE(
+        std::all_of(points->begin(), points->end(), [](float v) { return std::isfinite(v); }));
+  }
+  for (const auto* conf : {&result.conf_1, &result.conf_2}) {
+    ASSERT_EQ(conf->size(), pixels);
+    EXPECT_TRUE(
+        std::all_of(conf->begin(), conf->end(), [](float v) { return std::isfinite(v) && v > 0; }));
+  }
 }

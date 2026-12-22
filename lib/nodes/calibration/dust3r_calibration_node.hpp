@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -198,7 +199,9 @@ class dust3r_calibration_node : public coalsack::graph_node {
       preprocessed[i] = dust3r::preprocess_image(bgr_images[i]);
     }
 
-    {
+    std::vector<dust3r::pair_result> pair_results;
+    pair_results.reserve(static_cast<size_t>(N * (N - 1)));
+    try {
       std::lock_guard lock(engine_mtx_);
       if (!engine_) {
         if (model_path_.empty()) {
@@ -209,25 +212,26 @@ class dust3r_calibration_node : public coalsack::graph_node {
         engine_ = std::make_unique<dust3r::dust3r_inference>(model_path_);
         spdlog::info("dust3r_calibration_node: model loaded");
       }
-    }
 
-    std::vector<dust3r::pair_result> pair_results;
-    pair_results.reserve(static_cast<size_t>(N * (N - 1)));
-    for (int i = 0; i < N; ++i) {
-      for (int j = 0; j < N; ++j) {
-        if (i == j) continue;
-        auto res = engine_->inference(preprocessed[i], preprocessed[j]);
-        dust3r::pair_result pr;
-        pr.idx1 = i;
-        pr.idx2 = j;
-        pr.view1.camera_name = ordered_names[i];
-        pr.view1.pts3d = std::move(res.pts3d_1);
-        pr.view1.conf = std::move(res.conf_1);
-        pr.view2.camera_name = ordered_names[j];
-        pr.view2.pts3d = std::move(res.pts3d_2);
-        pr.view2.conf = std::move(res.conf_2);
-        pair_results.push_back(std::move(pr));
+      for (int i = 0; i < N; ++i) {
+        for (int j = 0; j < N; ++j) {
+          if (i == j) continue;
+          auto res = engine_->inference(preprocessed[i], preprocessed[j]);
+          dust3r::pair_result pr;
+          pr.idx1 = i;
+          pr.idx2 = j;
+          pr.view1.camera_name = ordered_names[i];
+          pr.view1.pts3d = std::move(res.pts3d_1);
+          pr.view1.conf = std::move(res.conf_1);
+          pr.view2.camera_name = ordered_names[j];
+          pr.view2.pts3d = std::move(res.pts3d_2);
+          pr.view2.conf = std::move(res.conf_2);
+          pair_results.push_back(std::move(pr));
+        }
       }
+    } catch (const std::exception& ex) {
+      spdlog::error("dust3r_calibration_node: inference failed: {}", ex.what());
+      return;
     }
 
     // Global alignment (no known intrinsics/extrinsics)
