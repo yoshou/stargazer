@@ -117,6 +117,7 @@ class mvpose_reconstruct_node : public image_reconstruct_node {
 
   void set_flip_tta(bool value) { rtm_config.flip_tta = value; }
   void set_undistort_crops(bool value) { rtm_config.undistort_crops = value; }
+  void set_gpu_devices(std::vector<int> devices) { rtm_config.gpu_devices = std::move(devices); }
   void set_min_pelvis_y_m(double value) { assoc_config.min_pelvis_y_m = value; }
   void set_max_pelvis_y_m(double value) { assoc_config.max_pelvis_y_m = value; }
   void set_max_horizontal_radius_m(double value) { assoc_config.max_horizontal_radius_m = value; }

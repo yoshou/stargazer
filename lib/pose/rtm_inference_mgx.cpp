@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -12,6 +13,8 @@
 #include <mutex>
 #include <numeric>
 #include <opencv2/dnn.hpp>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -120,7 +123,10 @@ struct mgx_program_bundle_t {
   }
 };
 
-// Per-GPU RTMPose runner holding backbone + FP32 head programs, HIP stream, and reusable buffers.
+// Per-GPU RTMPose runner holding backbone + FP32 head programs, pinned upload staging, and device
+// buffers. Uses migraphx::program::eval() rather than run_async() to avoid ROCm stream-switch
+// dispatch stalls while preserving exact synchronization via hipStreamSynchronize /
+// hipDeviceSynchronize.
 class mgx_pose_runner {
  public:
   mgx_pose_runner(int device_id, const std::string& model_dir, size_t max_views)
@@ -141,6 +147,7 @@ class mgx_pose_runner {
         backbones_[b] = std::move(bb);
         heads_[b] = std::move(hd);
         max_batch_ = std::max(max_batch_, b);
+        min_batch_ = (min_batch_ == 0) ? b : std::min(min_batch_, b);
       }
     }
     if (backbones_.empty()) {
@@ -149,8 +156,10 @@ class mgx_pose_runner {
 
     const size_t img_bytes = static_cast<size_t>(kMaxImageW) * kMaxImageH * 3;
     d_images_.resize(max_views_, nullptr);
+    h_images_.resize(max_views_, nullptr);
     for (size_t i = 0; i < max_views_; ++i) {
       HIP_CHECK(hipMalloc(&d_images_[i], img_bytes));
+      HIP_CHECK(hipHostMalloc(&h_images_[i], img_bytes));
     }
 
     const size_t in_elems = max_batch_ * 3 * kPoseInputH * kPoseInputW;
@@ -165,12 +174,45 @@ class mgx_pose_runner {
     HIP_CHECK(hipMalloc(&d_simcc_y_, simcc_y_elems * sizeof(float)));
     HIP_CHECK(hipMalloc(&d_decoded_, decoded_elems * sizeof(float)));
     HIP_CHECK(hipHostMalloc(&h_decoded_, decoded_elems * sizeof(float)));
+
+    for (const auto& [b, bb] : backbones_) {
+      migraphx::program_parameters bp;
+      migraphx::shape in_shape{migraphx_shape_float_type, bb.input_dims};
+      bp.add(bb.input_name.c_str(), migraphx::argument(in_shape, d_input_));
+      migraphx::shape out_shape{migraphx_shape_float_type, bb.output_dims[0]};
+      bp.add(bb.output_param_names[0].c_str(), migraphx::argument(out_shape, d_feat_));
+      bb_params_[b] = std::move(bp);
+
+      const auto& hd = heads_.at(b);
+      migraphx::program_parameters hp;
+      migraphx::shape hd_in_shape{migraphx_shape_float_type, hd.input_dims};
+      hp.add(hd.input_name.c_str(), migraphx::argument(hd_in_shape, d_feat_));
+      migraphx::shape out_x_shape{migraphx_shape_float_type, hd.output_dims[0]};
+      migraphx::shape out_y_shape{migraphx_shape_float_type, hd.output_dims[1]};
+      hp.add(hd.output_param_names[0].c_str(), migraphx::argument(out_x_shape, d_simcc_x_));
+      hp.add(hd.output_param_names[1].c_str(), migraphx::argument(out_y_shape, d_simcc_y_));
+      hd_params_[b] = std::move(hp);
+    }
+
+    // Eagerly execute one warmup pass per compiled batch size to eliminate mid-stream JIT stalls.
+    HIP_CHECK(hipMemset(d_input_, 0, in_elems * sizeof(float)));
+    HIP_CHECK(hipMemset(d_feat_, 0, feat_elems * sizeof(float)));
+    HIP_CHECK(hipDeviceSynchronize());
+    for (const auto& [b, bb] : backbones_) {
+      bb.prog.eval(bb_params_.at(b));
+      HIP_CHECK(hipDeviceSynchronize());
+      heads_.at(b).prog.eval(hd_params_.at(b));
+      HIP_CHECK(hipDeviceSynchronize());
+    }
   }
 
   ~mgx_pose_runner() {
     if (hipSetDevice(device_id_) == hipSuccess) {
       for (uint8_t* ptr : d_images_) {
         if (ptr) (void)hipFree(ptr);
+      }
+      for (uint8_t* ptr : h_images_) {
+        if (ptr) (void)hipHostFree(ptr);
       }
       if (d_input_) (void)hipFree(d_input_);
       if (d_feat_) (void)hipFree(d_feat_);
@@ -190,17 +232,20 @@ class mgx_pose_runner {
     const size_t img_bytes = static_cast<size_t>(kMaxImageW) * kMaxImageH * 3;
     const size_t prev = d_images_.size();
     d_images_.resize(count, nullptr);
+    h_images_.resize(count, nullptr);
     for (size_t i = prev; i < count; ++i) {
       HIP_CHECK(hipMalloc(&d_images_[i], img_bytes));
+      HIP_CHECK(hipHostMalloc(&h_images_[i], img_bytes));
     }
   }
 
-  // Upload images to device memory if not already cached by a preceding detect() call.
+  // Upload images via pinned host staging if not already cached by a preceding detect() call.
   void upload_images(const std::vector<cv::Mat>& images) {
     HIP_CHECK(hipSetDevice(device_id_));
     ensure_image_slots(images.size());
     image_dims_.resize(images.size());
     uploaded_ptrs_.resize(images.size(), nullptr);
+    bool copied_any = false;
     for (size_t i = 0; i < images.size(); ++i) {
       const auto& im = images[i];
       if (im.empty()) {
@@ -217,9 +262,22 @@ class mgx_pose_runner {
       }
       image_dims_[i] = {im.cols, im.rows};
       uploaded_ptrs_[i] = im.data;
-      HIP_CHECK(hipMemcpy2DAsync(d_images_[i], static_cast<size_t>(im.cols) * 3, im.data, im.step,
-                                 static_cast<size_t>(im.cols) * 3, static_cast<size_t>(im.rows),
-                                 hipMemcpyHostToDevice, stream_));
+      const size_t row_bytes = static_cast<size_t>(im.cols) * 3;
+      const size_t total_bytes = row_bytes * static_cast<size_t>(im.rows);
+      if (im.isContinuous()) {
+        std::memcpy(h_images_[i], im.data, total_bytes);
+      } else {
+        for (int r = 0; r < im.rows; ++r) {
+          std::memcpy(h_images_[i] + static_cast<size_t>(r) * row_bytes, im.ptr<uint8_t>(r),
+                      row_bytes);
+        }
+      }
+      HIP_CHECK(
+          hipMemcpyAsync(d_images_[i], h_images_[i], total_bytes, hipMemcpyHostToDevice, stream_));
+      copied_any = true;
+    }
+    if (copied_any) {
+      HIP_CHECK(hipStreamSynchronize(stream_));
     }
   }
 
@@ -227,33 +285,33 @@ class mgx_pose_runner {
     std::fill(uploaded_ptrs_.begin(), uploaded_ptrs_.end(), nullptr);
   }
 
-  // Raw crop-space predictions [req][133] = (x_crop, y_crop, score).
-  std::vector<std::array<cv::Point3f, kNumCocoWholeBody>> run(
-      const std::vector<camera_model_t>& cameras, const std::vector<pose_crop_request_t>& requests,
-      bool undistort_crops, bool flip_x) {
+  // Run RTMPose on requests[start .. start + slice_count) and write raw crop-space predictions
+  // into out_dst[start .. start + slice_count).
+  void run_slice(const std::vector<camera_model_t>& cameras,
+                 const std::vector<pose_crop_request_t>& requests, size_t start, size_t slice_count,
+                 bool undistort_crops, bool flip_x,
+                 std::vector<std::array<cv::Point3f, kNumCocoWholeBody>>& out_dst) {
     HIP_CHECK(hipSetDevice(device_id_));
-    const size_t total = requests.size();
-    std::vector<std::array<cv::Point3f, kNumCocoWholeBody>> out(total);
-    if (total == 0) {
-      return out;
+    if (slice_count == 0) {
+      return;
     }
 
     const std::array<float, 5> zero_dist = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const size_t crop_elems = 3 * kPoseInputH * kPoseInputW;
 
     size_t offset = 0;
-    while (offset < total) {
-      const size_t remaining = total - offset;
-      size_t batch = 5;
-      if (remaining > 5 && backbones_.count(10)) {
+    while (offset < slice_count) {
+      const size_t remaining = slice_count - offset;
+      size_t batch = min_batch_;
+      if (remaining > min_batch_ && backbones_.count(10)) {
         batch = 10;
-      } else if (!backbones_.count(5)) {
+      } else if (!backbones_.count(batch)) {
         batch = backbones_.begin()->first;
       }
       const size_t count = std::min(remaining, batch);
 
       for (size_t slot = 0; slot < batch; ++slot) {
-        const auto& req = requests[offset + std::min(slot, count - 1)];
+        const auto& req = requests[start + offset + std::min(slot, count - 1)];
         const size_t v = req.view_index;
         const int w = image_dims_[v].first;
         const int h = image_dims_[v].second;
@@ -265,28 +323,12 @@ class mgx_pose_runner {
             static_cast<float>(cam.K(1, 1)), static_cast<float>(cam.K(0, 2)),
             static_cast<float>(cam.K(1, 2)), dist, flip_x, kMeanRgb, kStdRgb, stream_);
       }
+      HIP_CHECK(hipStreamSynchronize(stream_));
 
-      auto& bb = backbones_.at(batch);
-      auto& hd = heads_.at(batch);
-
-      {
-        migraphx::program_parameters params;
-        migraphx::shape in_shape{migraphx_shape_float_type, bb.input_dims};
-        params.add(bb.input_name.c_str(), migraphx::argument(in_shape, d_input_));
-        migraphx::shape out_shape{migraphx_shape_float_type, bb.output_dims[0]};
-        params.add(bb.output_param_names[0].c_str(), migraphx::argument(out_shape, d_feat_));
-        bb.prog.run_async(params, stream_);
-      }
-      {
-        migraphx::program_parameters params;
-        migraphx::shape in_shape{migraphx_shape_float_type, hd.input_dims};
-        params.add(hd.input_name.c_str(), migraphx::argument(in_shape, d_feat_));
-        migraphx::shape out_x_shape{migraphx_shape_float_type, hd.output_dims[0]};
-        migraphx::shape out_y_shape{migraphx_shape_float_type, hd.output_dims[1]};
-        params.add(hd.output_param_names[0].c_str(), migraphx::argument(out_x_shape, d_simcc_x_));
-        params.add(hd.output_param_names[1].c_str(), migraphx::argument(out_y_shape, d_simcc_y_));
-        hd.prog.run_async(params, stream_);
-      }
+      backbones_.at(batch).prog.eval(bb_params_.at(batch));
+      HIP_CHECK(hipDeviceSynchronize());
+      heads_.at(batch).prog.eval(hd_params_.at(batch));
+      HIP_CHECK(hipDeviceSynchronize());
 
       decode_simcc_gpu(d_simcc_x_, d_simcc_y_, d_decoded_, static_cast<int>(count),
                        kNumCocoWholeBody, kSimccXLen, kSimccYLen, flip_x, stream_);
@@ -296,7 +338,7 @@ class mgx_pose_runner {
       HIP_CHECK(hipStreamSynchronize(stream_));
 
       for (size_t s = 0; s < count; ++s) {
-        auto& pts = out[offset + s];
+        auto& pts = out_dst[start + offset + s];
         const float* base = h_decoded_ + s * kNumCocoWholeBody * 3;
         for (int j = 0; j < kNumCocoWholeBody; ++j) {
           pts[j] = cv::Point3f(base[j * 3 + 0], base[j * 3 + 1], base[j * 3 + 2]);
@@ -305,21 +347,25 @@ class mgx_pose_runner {
 
       offset += count;
     }
-
-    return out;
   }
 
+  int device_id() const { return device_id_; }
+  size_t min_batch() const { return min_batch_; }
   uint8_t* device_image(size_t idx) const { return d_images_[idx]; }
   hipStream_t stream() const { return stream_; }
 
  private:
   int device_id_ = 0;
   size_t max_views_ = 5;
+  size_t min_batch_ = 0;
   size_t max_batch_ = 0;
   hipStream_t stream_ = nullptr;
   std::unordered_map<size_t, mgx_program_bundle_t> backbones_;
   std::unordered_map<size_t, mgx_program_bundle_t> heads_;
+  std::unordered_map<size_t, migraphx::program_parameters> bb_params_;
+  std::unordered_map<size_t, migraphx::program_parameters> hd_params_;
   std::vector<uint8_t*> d_images_;
+  std::vector<uint8_t*> h_images_;
   std::vector<std::pair<int, int>> image_dims_;
   std::vector<const uint8_t*> uploaded_ptrs_;
   float* d_input_ = nullptr;
@@ -394,6 +440,102 @@ class single_worker_pool {
   std::thread worker_;
 };
 
+struct gpu_worker_t {
+  int device_id = 0;
+  std::unique_ptr<mgx_pose_runner> runner;
+  std::unique_ptr<single_worker_pool> pool;
+};
+
+// Resolve active HIP device list from config (empty = all visible devices).
+std::vector<int> resolve_gpu_devices(const std::vector<int>& requested, int device_count) {
+  std::vector<int> out;
+  if (requested.empty()) {
+    out.reserve(static_cast<size_t>(device_count));
+    for (int d = 0; d < device_count; ++d) {
+      out.push_back(d);
+    }
+    return out;
+  }
+  std::set<int> seen;
+  for (int d : requested) {
+    if (d < 0 || d >= device_count) {
+      throw std::runtime_error("rtm_inference_mgx: invalid GPU device id " + std::to_string(d) +
+                               " (available: 0.." + std::to_string(device_count - 1) + ")");
+    }
+    if (seen.insert(d).second) {
+      out.push_back(d);
+    }
+  }
+  if (out.empty()) {
+    out.push_back(0);
+  }
+  return out;
+}
+
+// Choose the RTMDet device index among active GPUs.
+// On multi-GPU hosts, prefer a non-zero device (keeping GPU 0 free for display/Vulkan) with the
+// highest compute capacity (multiProcessorCount, tie-breaking on higher index).
+size_t select_det_worker_index(const std::vector<int>& devices) {
+  if (devices.size() <= 1) {
+    return 0;
+  }
+  size_t best_idx = devices.size() - 1;
+  int best_cu = -1;
+  bool found_nonzero = false;
+  for (size_t i = 0; i < devices.size(); ++i) {
+    const int dev = devices[i];
+    if (dev == 0 && found_nonzero) {
+      continue;
+    }
+    hipDeviceProp_t prop{};
+    const int cu =
+        (hipGetDeviceProperties(&prop, dev) == hipSuccess) ? prop.multiProcessorCount : 0;
+    if (dev != 0 && !found_nonzero) {
+      found_nonzero = true;
+      best_idx = i;
+      best_cu = cu;
+    } else if (cu >= best_cu) {
+      best_idx = i;
+      best_cu = cu;
+    }
+  }
+  return best_idx;
+}
+
+std::string format_device_list(const std::vector<gpu_worker_t>& gpus) {
+  std::ostringstream oss;
+  for (size_t i = 0; i < gpus.size(); ++i) {
+    if (i > 0) oss << ", ";
+    oss << gpus[i].device_id;
+  }
+  return oss.str();
+}
+
+// Partition [0, total) into `num_shards` contiguous ranges aligned to `min_batch` when possible.
+std::vector<std::pair<size_t, size_t>> partition_crop_ranges(size_t total, size_t num_shards,
+                                                             size_t min_batch) {
+  std::vector<std::pair<size_t, size_t>> ranges;
+  if (total == 0 || num_shards == 0) {
+    return ranges;
+  }
+  const size_t step = std::max<size_t>(1, min_batch);
+  const size_t total_blocks = (total + step - 1) / step;
+  const size_t shards = std::min(num_shards, total_blocks);
+  ranges.reserve(shards);
+
+  size_t block_cursor = 0;
+  for (size_t s = 0; s < shards; ++s) {
+    const size_t blocks = (total_blocks - block_cursor + (shards - s - 1)) / (shards - s);
+    const size_t start = block_cursor * step;
+    const size_t end = (s + 1 == shards) ? total : std::min(total, (block_cursor + blocks) * step);
+    if (end > start) {
+      ranges.emplace_back(start, end - start);
+    }
+    block_cursor += blocks;
+  }
+  return ranges;
+}
+
 class rtm_inference_mgx final : public rtm_inference_backend {
  public:
   explicit rtm_inference_mgx(const rtm_config_t& config) : config_(config) {
@@ -403,7 +545,11 @@ class rtm_inference_mgx final : public rtm_inference_backend {
       throw std::runtime_error("rtm_inference_mgx: no ROCm HIP devices detected");
     }
 
-    HIP_CHECK(hipSetDevice(0));
+    const std::vector<int> devices = resolve_gpu_devices(config_.gpu_devices, device_count);
+    det_worker_idx_ = select_det_worker_index(devices);
+    det_device_ = devices[det_worker_idx_];
+
+    HIP_CHECK(hipSetDevice(det_device_));
 
     // Load RTMDet-M compiled model (preferring configured precision with fallback).
     const std::string primary_det =
@@ -423,19 +569,40 @@ class rtm_inference_mgx final : public rtm_inference_backend {
     HIP_CHECK(hipMalloc(&d_det_output_, det_out_elems * sizeof(float)));
     HIP_CHECK(hipHostMalloc(&h_det_output_, det_out_elems * sizeof(float)));
 
-    pose_gpu0_ = std::make_unique<mgx_pose_runner>(0, config_.model_dir, 8);
-    if (config_.flip_tta && device_count >= 2) {
-      pose_gpu1_ = std::make_unique<mgx_pose_runner>(1, config_.model_dir, 8);
-      gpu1_pool_ = std::make_unique<single_worker_pool>();
-      spdlog::info("rtm_inference_mgx: enabled dual-GPU parallel Flip TTA (GPU 0 + GPU 1)");
-    } else if (config_.flip_tta) {
-      spdlog::info("rtm_inference_mgx: single-GPU mode; Flip TTA runs sequentially on GPU 0");
+    migraphx::shape in_shape{migraphx_shape_float_type, det_prog_.input_dims};
+    det_params_.add(det_prog_.input_name.c_str(), migraphx::argument(in_shape, d_det_input_));
+    migraphx::shape out_shape{migraphx_shape_float_type, det_prog_.output_dims[0]};
+    det_params_.add(det_prog_.output_param_names[0].c_str(),
+                    migraphx::argument(out_shape, d_det_output_));
+
+    // Eagerly execute one warmup pass for RTMDet to eliminate first-frame latency spike.
+    HIP_CHECK(hipMemset(d_det_input_, 0, det_in_elems * sizeof(float)));
+    HIP_CHECK(hipDeviceSynchronize());
+    det_prog_.prog.eval(det_params_);
+    HIP_CHECK(hipDeviceSynchronize());
+
+    gpus_.reserve(devices.size());
+    for (int dev : devices) {
+      gpu_worker_t w;
+      w.device_id = dev;
+      w.runner = std::make_unique<mgx_pose_runner>(dev, config_.model_dir, 8);
+      if (devices.size() > 1) {
+        w.pool = std::make_unique<single_worker_pool>();
+      }
+      gpus_.push_back(std::move(w));
     }
+
+    spdlog::info("rtm_inference_mgx: initialized {} GPU(s) [{}] (RTMDet on GPU {}, Flip TTA={})",
+                 gpus_.size(), format_device_list(gpus_), det_device_,
+                 config_.flip_tta ? "on" : "off");
   }
 
   ~rtm_inference_mgx() override {
-    gpu1_pool_.reset();
-    if (hipSetDevice(0) == hipSuccess) {
+    for (auto& g : gpus_) {
+      g.pool.reset();
+    }
+    gpus_.clear();
+    if (hipSetDevice(det_device_) == hipSuccess) {
       if (d_det_input_) (void)hipFree(d_det_input_);
       if (d_det_output_) (void)hipFree(d_det_output_);
       if (h_det_output_) (void)hipHostFree(h_det_output_);
@@ -449,19 +616,25 @@ class rtm_inference_mgx final : public rtm_inference_backend {
       return results;
     }
 
-    HIP_CHECK(hipSetDevice(0));
-    pose_gpu0_->invalidate_upload_cache();
-    pose_gpu0_->upload_images(images);
-    hipStream_t stream = pose_gpu0_->stream();
-
-    // Overlap uploading raw images to GPU 1 while GPU 0 executes RTMDet.
-    std::future<void> gpu1_upload;
-    if (config_.flip_tta && pose_gpu1_ && gpu1_pool_) {
-      gpu1_upload = gpu1_pool_->submit([this, &images]() {
-        pose_gpu1_->invalidate_upload_cache();
-        pose_gpu1_->upload_images(images);
-      });
+    // Overlap uploading raw images to all peer GPUs while det_worker_idx_ executes RTMDet.
+    std::vector<std::future<void>> peer_uploads;
+    if (gpus_.size() > 1) {
+      peer_uploads.reserve(gpus_.size() - 1);
+      for (size_t i = 0; i < gpus_.size(); ++i) {
+        if (i == det_worker_idx_) continue;
+        mgx_pose_runner* runner = gpus_[i].runner.get();
+        peer_uploads.push_back(gpus_[i].pool->submit([runner, &images]() {
+          runner->invalidate_upload_cache();
+          runner->upload_images(images);
+        }));
+      }
     }
+
+    mgx_pose_runner* det_runner = gpus_[det_worker_idx_].runner.get();
+    HIP_CHECK(hipSetDevice(det_device_));
+    det_runner->invalidate_upload_cache();
+    det_runner->upload_images(images);
+    hipStream_t stream = det_runner->stream();
 
     const size_t det_plane_elems = 3 * kDetInputH * kDetInputW;
     const auto& grid = get_det_grid();
@@ -483,18 +656,14 @@ class rtm_inference_mgx final : public rtm_inference_backend {
         if (slot < count) {
           lb_params[slot] = lb;
         }
-        preprocess_letterbox_gpu(pose_gpu0_->device_image(v), im.cols, im.rows, im.cols * 3,
+        preprocess_letterbox_gpu(det_runner->device_image(v), im.cols, im.rows, im.cols * 3,
                                  d_det_input_ + slot * det_plane_elems, kDetInputW, kDetInputH, lb,
                                  114, kMeanRgb, kStdRgb, stream);
       }
+      HIP_CHECK(hipStreamSynchronize(stream));
 
-      migraphx::program_parameters params;
-      migraphx::shape in_shape{migraphx_shape_float_type, det_prog_.input_dims};
-      params.add(det_prog_.input_name.c_str(), migraphx::argument(in_shape, d_det_input_));
-      migraphx::shape out_shape{migraphx_shape_float_type, det_prog_.output_dims[0]};
-      params.add(det_prog_.output_param_names[0].c_str(),
-                 migraphx::argument(out_shape, d_det_output_));
-      det_prog_.prog.run_async(params, stream);
+      det_prog_.prog.eval(det_params_);
+      HIP_CHECK(hipDeviceSynchronize());
 
       const size_t copy_elems = count * kDetAnchors * 5;
       HIP_CHECK(hipMemcpyAsync(h_det_output_, d_det_output_, copy_elems * sizeof(float),
@@ -571,8 +740,10 @@ class rtm_inference_mgx final : public rtm_inference_backend {
       offset += count;
     }
 
-    if (gpu1_upload.valid()) {
-      gpu1_upload.get();
+    for (auto& fut : peer_uploads) {
+      if (fut.valid()) {
+        fut.get();
+      }
     }
     return results;
   }
@@ -586,22 +757,87 @@ class rtm_inference_mgx final : public rtm_inference_backend {
       return results;
     }
 
-    std::vector<std::array<cv::Point3f, kNumCocoWholeBody>> normal_raw;
+    std::vector<std::array<cv::Point3f, kNumCocoWholeBody>> normal_raw(total);
     std::vector<std::array<cv::Point3f, kNumCocoWholeBody>> flip_raw;
+    if (config_.flip_tta) {
+      flip_raw.resize(total);
+    }
 
-    if (config_.flip_tta && pose_gpu1_ && gpu1_pool_) {
-      auto fut = gpu1_pool_->submit([&]() {
-        pose_gpu1_->upload_images(images);
-        return pose_gpu1_->run(cameras, requests, config_.undistort_crops, true);
-      });
-      pose_gpu0_->upload_images(images);
-      normal_raw = pose_gpu0_->run(cameras, requests, config_.undistort_crops, false);
-      flip_raw = fut.get();
-    } else {
-      pose_gpu0_->upload_images(images);
-      normal_raw = pose_gpu0_->run(cameras, requests, config_.undistort_crops, false);
+    const size_t n_gpus = gpus_.size();
+    const size_t min_b = gpus_[det_worker_idx_].runner->min_batch();
+
+    if (n_gpus == 1) {
+      auto* runner = gpus_[0].runner.get();
+      runner->upload_images(images);
+      runner->run_slice(cameras, requests, 0, total, config_.undistort_crops, false, normal_raw);
       if (config_.flip_tta) {
-        flip_raw = pose_gpu0_->run(cameras, requests, config_.undistort_crops, true);
+        runner->run_slice(cameras, requests, 0, total, config_.undistort_crops, true, flip_raw);
+      }
+    } else {
+      // Build sharded pose tasks across all N GPUs (normal pass + optional flip pass).
+      struct pose_shard_t {
+        bool flip_x = false;
+        size_t start = 0;
+        size_t count = 0;
+      };
+      std::vector<pose_shard_t> shards;
+      if (config_.flip_tta) {
+        const size_t flip_gpus = (n_gpus + 1) / 2;
+        const size_t norm_gpus = n_gpus - flip_gpus;
+        const auto flip_ranges = partition_crop_ranges(total, flip_gpus, min_b);
+        const auto norm_ranges = partition_crop_ranges(total, norm_gpus, min_b);
+        for (const auto& [st, cnt] : flip_ranges) {
+          shards.push_back({true, st, cnt});
+        }
+        for (const auto& [st, cnt] : norm_ranges) {
+          shards.push_back({false, st, cnt});
+        }
+      } else {
+        const auto norm_ranges = partition_crop_ranges(total, n_gpus, min_b);
+        for (const auto& [st, cnt] : norm_ranges) {
+          shards.push_back({false, st, cnt});
+        }
+      }
+
+      // Order active GPU indices with det_worker_idx_ first (already warm on caller thread).
+      std::vector<size_t> gpu_order;
+      gpu_order.reserve(n_gpus);
+      gpu_order.push_back(det_worker_idx_);
+      for (size_t i = 0; i < n_gpus; ++i) {
+        if (i != det_worker_idx_) {
+          gpu_order.push_back(i);
+        }
+      }
+
+      // Dispatch shards[1..] to peer GPU worker pools and run shards[0] on det_worker_idx_.
+      std::vector<std::future<void>> futs;
+      futs.reserve(shards.size() > 1 ? shards.size() - 1 : 0);
+      for (size_t s = 1; s < shards.size(); ++s) {
+        const size_t g_idx = gpu_order[s];
+        const auto shard = shards[s];
+        mgx_pose_runner* runner = gpus_[g_idx].runner.get();
+        auto* dst = shard.flip_x ? &flip_raw : &normal_raw;
+        futs.push_back(
+            gpus_[g_idx].pool->submit([this, runner, &images, &cameras, &requests, shard, dst]() {
+              runner->upload_images(images);
+              runner->run_slice(cameras, requests, shard.start, shard.count,
+                                config_.undistort_crops, shard.flip_x, *dst);
+            }));
+      }
+
+      if (!shards.empty()) {
+        const auto shard0 = shards[0];
+        mgx_pose_runner* runner0 = gpus_[gpu_order[0]].runner.get();
+        auto* dst0 = shard0.flip_x ? &flip_raw : &normal_raw;
+        runner0->upload_images(images);
+        runner0->run_slice(cameras, requests, shard0.start, shard0.count, config_.undistort_crops,
+                           shard0.flip_x, *dst0);
+      }
+
+      for (auto& fut : futs) {
+        if (fut.valid()) {
+          fut.get();
+        }
       }
     }
 
@@ -637,14 +873,15 @@ class rtm_inference_mgx final : public rtm_inference_backend {
 
  private:
   rtm_config_t config_;
+  size_t det_worker_idx_ = 0;
+  int det_device_ = 0;
   mgx_program_bundle_t det_prog_;
+  migraphx::program_parameters det_params_;
   size_t det_batch_ = 5;
   float* d_det_input_ = nullptr;
   float* d_det_output_ = nullptr;
   float* h_det_output_ = nullptr;
-  std::unique_ptr<mgx_pose_runner> pose_gpu0_;
-  std::unique_ptr<mgx_pose_runner> pose_gpu1_;
-  std::unique_ptr<single_worker_pool> gpu1_pool_;
+  std::vector<gpu_worker_t> gpus_;
 };
 
 }  // namespace

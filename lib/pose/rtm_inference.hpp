@@ -24,6 +24,8 @@ struct rtm_config_t {
   bool flip_tta = true;
   bool use_fp16_det = true;
   bool undistort_crops = true;
+  // Explicit GPU device indices to use (empty = auto-detect all visible devices).
+  std::vector<int> gpu_devices;
 };
 
 struct det_box_t {

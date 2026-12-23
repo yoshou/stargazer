@@ -637,6 +637,18 @@ void build_graph_from_json(const std::vector<node_def>& nodes,
         if (node.contains_param("max_horizontal_radius_m")) {
           n->set_max_horizontal_radius_m(node.get_param<double>("max_horizontal_radius_m"));
         }
+        if (node.contains_param("gpu_devices")) {
+          const auto csv = node.get_param<std::string>("gpu_devices");
+          std::vector<int> devices;
+          std::stringstream ss(csv);
+          std::string token;
+          while (std::getline(ss, token, ',')) {
+            if (!token.empty()) {
+              devices.push_back(std::stoi(token));
+            }
+          }
+          n->set_gpu_devices(std::move(devices));
+        }
         graph_node = n;
         break;
       }

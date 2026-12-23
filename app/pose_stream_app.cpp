@@ -221,6 +221,7 @@ void print_usage(const char* prog) {
       << "  --address <addr>      gRPC listen address (default: 0.0.0.0:50052)\n"
       << "  --model-dir <dir>     MIGraphX/MLP model directory (default: models/mvpose)\n"
       << "  --cameras <csv>       Comma-separated camera names to include\n"
+      << "  --gpus <csv>          Comma-separated GPU device IDs (default: all visible)\n"
       << "  --start-s <sec>       RGB DB replay start offset in seconds (default: 6.0)\n"
       << "  --stop-s <sec>        RGB DB replay stop offset in seconds (default: 119.0)\n"
       << "  --fps <hz>            Panoptic timestamp rate (default: 29.97002997)\n"
@@ -245,6 +246,7 @@ int main(int argc, char* argv[]) {
   std::string address = "0.0.0.0:50052";
   std::string model_dir = "models/mvpose";
   std::vector<std::string> camera_filter;
+  std::vector<int> gpu_devices;
   double start_s = 6.0;
   double stop_s = 119.0;
   double fps = 30000.0 / 1001.0;
@@ -281,6 +283,10 @@ int main(int argc, char* argv[]) {
       model_dir = next();
     } else if (arg == "--cameras") {
       camera_filter = split_csv(next());
+    } else if (arg == "--gpus") {
+      for (const auto& token : split_csv(next())) {
+        gpu_devices.push_back(std::stoi(token));
+      }
     } else if (arg == "--start-s") {
       start_s = std::stod(next());
     } else if (arg == "--stop-s") {
@@ -353,6 +359,9 @@ int main(int argc, char* argv[]) {
   reconstruct_node->set_model_dir(model_dir);
   reconstruct_node->set_flip_tta(flip_tta);
   reconstruct_node->set_undistort_crops(undistort_crops);
+  if (!gpu_devices.empty()) {
+    reconstruct_node->set_gpu_devices(gpu_devices);
+  }
   reconstruct_node->set_cameras(cameras);
   reconstruct_node->set_axis(axis);
   reconstruct_node->initialize();
@@ -485,11 +494,8 @@ int main(int argc, char* argv[]) {
         "{:.2f}s..{:.2f}s)",
         rgb_db, num_bundles, sync_interval_ms, start_s, stop_s);
 
-    const double first_rel_ms = bundles.empty() ? 0.0 : bundles.front().rel_ts_ms;
-    const auto replay_start = std::chrono::steady_clock::now();
-
-    for (size_t i = 0; i < num_bundles && !g_stop.load(); ++i) {
-      const auto& bundle = bundles[i];
+    auto decode_bundle = [&](size_t idx) {
+      const auto& bundle = bundles[idx];
       std::vector<std::pair<size_t, std::vector<uint8_t>>> to_decode;
       to_decode.reserve(bundle.entries.size());
 
@@ -504,33 +510,49 @@ int main(int argc, char* argv[]) {
         }
       }
 
-      std::vector<std::future<cv::Mat>> futs;
-      futs.reserve(to_decode.size());
-      for (const auto& [k, bytes] : to_decode) {
-        (void)k;
-        futs.push_back(std::async(std::launch::async, [&bytes]() {
-          return decode_jpeg_bgr(bytes.data(), bytes.size());
-        }));
-      }
-
-      std::vector<std::tuple<std::string, cv::Mat, double>> views;
-      views.reserve(to_decode.size());
-      for (size_t m = 0; m < to_decode.size(); ++m) {
-        cv::Mat img = futs[m].get();
-        if (!img.empty()) {
-          const size_t k = to_decode[m].first;
-          views.emplace_back(std::get<0>(bundle.entries[k]), std::move(img),
-                             std::get<2>(bundle.entries[k]));
+      return std::async(std::launch::async, [to_decode = std::move(to_decode), bundle, idx]() {
+        std::vector<std::future<cv::Mat>> futs;
+        futs.reserve(to_decode.size());
+        for (const auto& [k, bytes] : to_decode) {
+          (void)k;
+          futs.push_back(std::async(std::launch::async, [&bytes]() {
+            return decode_jpeg_bgr(bytes.data(), bytes.size());
+          }));
         }
+        std::vector<std::tuple<std::string, cv::Mat, double>> views;
+        views.reserve(to_decode.size());
+        for (size_t m = 0; m < to_decode.size(); ++m) {
+          cv::Mat img = futs[m].get();
+          if (!img.empty()) {
+            const size_t k = to_decode[m].first;
+            views.emplace_back(std::get<0>(bundle.entries[k]), std::move(img),
+                               std::get<2>(bundle.entries[k]));
+          }
+        }
+        return build_frame_msg(static_cast<uint64_t>(idx), bundle.rel_ts_ms, views);
+      });
+    };
+
+    const double first_rel_ms = bundles.empty() ? 0.0 : bundles.front().rel_ts_ms;
+    const auto replay_start = std::chrono::steady_clock::now();
+
+    std::future<std::shared_ptr<coalsack::frame_message<coalsack::object_message>>> next_frame;
+    if (num_bundles > 0) {
+      next_frame = decode_bundle(0);
+    }
+
+    for (size_t i = 0; i < num_bundles && !g_stop.load(); ++i) {
+      auto frame_msg = next_frame.get();
+      if (i + 1 < num_bundles) {
+        next_frame = decode_bundle(i + 1);
       }
 
       if (pace) {
-        const auto deadline =
-            replay_start + std::chrono::duration<double>((bundle.rel_ts_ms - first_rel_ms) * 1e-3);
+        const auto deadline = replay_start + std::chrono::duration<double>(
+                                                 (bundles[i].rel_ts_ms - first_rel_ms) * 1e-3);
         std::this_thread::sleep_until(deadline);
       }
 
-      auto frame_msg = build_frame_msg(static_cast<uint64_t>(i), bundle.rel_ts_ms, views);
       reconstruct_node->process("default", frame_msg);
       ++frames_sent;
 
@@ -540,6 +562,9 @@ int main(int argc, char* argv[]) {
         spdlog::info("Streamed {}/{} frames ({:.1f} fps)", frames_sent, num_bundles,
                      static_cast<double>(frames_sent) / std::max(1e-6, elapsed_s));
       }
+    }
+    if (next_frame.valid()) {
+      (void)next_frame.get();
     }
 
     sqlite3_finalize(blob_stmt);
@@ -553,31 +578,47 @@ int main(int argc, char* argv[]) {
     spdlog::info("Replaying Panoptic {} (frames {}..{}, {} views)", panoptic_dir, start_frame,
                  end_frame, cam_names.size());
 
-    for (int f = start_frame; f <= end_frame && !g_stop.load(); ++f) {
-      std::vector<std::future<cv::Mat>> futs;
-      futs.reserve(cam_names.size());
-      for (const auto& cname : cam_names) {
-        char bmp_name[64];
-        char jpg_name[64];
-        std::snprintf(bmp_name, sizeof(bmp_name), "%s_%08d.bmp", cname.c_str(), f);
-        std::snprintf(jpg_name, sizeof(jpg_name), "%s_%08d.jpg", cname.c_str(), f);
-        const auto bmp_path = std::filesystem::path(panoptic_dir) / cname / bmp_name;
-        const auto jpg_path = std::filesystem::path(panoptic_dir) / cname / jpg_name;
-        futs.push_back(std::async(std::launch::async, [bmp_path, jpg_path]() {
-          if (std::filesystem::exists(bmp_path)) {
-            return cv::imread(bmp_path.string(), cv::IMREAD_COLOR);
-          }
-          return read_jpeg_file_bgr(jpg_path.string());
-        }));
-      }
-
-      const double ts_ms = static_cast<double>(f) * (1000.0 / fps);
-      std::vector<std::tuple<std::string, cv::Mat, double>> views;
-      for (size_t c = 0; c < cam_names.size(); ++c) {
-        cv::Mat img = futs[c].get();
-        if (!img.empty()) {
-          views.emplace_back(cam_names[c], std::move(img), ts_ms);
+    auto load_panoptic_frame = [&](int f) {
+      return std::async(std::launch::async, [&, f]() {
+        std::vector<std::future<cv::Mat>> futs;
+        futs.reserve(cam_names.size());
+        for (const auto& cname : cam_names) {
+          char bmp_name[64];
+          char jpg_name[64];
+          std::snprintf(bmp_name, sizeof(bmp_name), "%s_%08d.bmp", cname.c_str(), f);
+          std::snprintf(jpg_name, sizeof(jpg_name), "%s_%08d.jpg", cname.c_str(), f);
+          const auto bmp_path = std::filesystem::path(panoptic_dir) / cname / bmp_name;
+          const auto jpg_path = std::filesystem::path(panoptic_dir) / cname / jpg_name;
+          futs.push_back(std::async(std::launch::async, [bmp_path, jpg_path]() {
+            if (std::filesystem::exists(bmp_path)) {
+              return cv::imread(bmp_path.string(), cv::IMREAD_COLOR);
+            }
+            return read_jpeg_file_bgr(jpg_path.string());
+          }));
         }
+
+        const double ts_ms = static_cast<double>(f) * (1000.0 / fps);
+        std::vector<std::tuple<std::string, cv::Mat, double>> views;
+        views.reserve(cam_names.size());
+        for (size_t c = 0; c < cam_names.size(); ++c) {
+          cv::Mat img = futs[c].get();
+          if (!img.empty()) {
+            views.emplace_back(cam_names[c], std::move(img), ts_ms);
+          }
+        }
+        return build_frame_msg(static_cast<uint64_t>(f), ts_ms, views);
+      });
+    };
+
+    std::future<std::shared_ptr<coalsack::frame_message<coalsack::object_message>>> next_frame;
+    if (start_frame <= end_frame) {
+      next_frame = load_panoptic_frame(start_frame);
+    }
+
+    for (int f = start_frame; f <= end_frame && !g_stop.load(); ++f) {
+      auto frame_msg = next_frame.get();
+      if (f + 1 <= end_frame) {
+        next_frame = load_panoptic_frame(f + 1);
       }
 
       if (pace) {
@@ -586,7 +627,6 @@ int main(int argc, char* argv[]) {
         std::this_thread::sleep_until(deadline);
       }
 
-      auto frame_msg = build_frame_msg(static_cast<uint64_t>(f), ts_ms, views);
       reconstruct_node->process("default", frame_msg);
       ++frames_sent;
 
@@ -596,6 +636,9 @@ int main(int argc, char* argv[]) {
         spdlog::info("Streamed {}/{} Panoptic frames ({:.1f} fps)", frames_sent, total,
                      static_cast<double>(frames_sent) / std::max(1e-6, elapsed_s));
       }
+    }
+    if (next_frame.valid()) {
+      (void)next_frame.get();
     }
   }
 
