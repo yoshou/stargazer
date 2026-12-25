@@ -230,6 +230,7 @@ void print_usage(const char* prog) {
       << "  --end-frame <n>       Panoptic inclusive last frame index (default: 0)\n"
       << "  --no-flip-tta         Disable Flip TTA\n"
       << "  --no-undistort-crops  Disable GPU crop undistortion\n"
+      << "  --enable-appearance-association  Use MVPose appearance matching (default: off)\n"
       << "  --lossless            Block instead of dropping frames in gRPC queue\n"
       << "  --pace                Sleep between ticks to match real-time FPS\n"
       << "  --wait-subscriber     Wait for a SubscribePosePrimitives client before replay\n"
@@ -255,6 +256,7 @@ int main(int argc, char* argv[]) {
   int end_frame = 0;
   bool flip_tta = true;
   bool undistort_crops = true;
+  bool enable_appearance_association = false;
   bool lossless = false;
   bool pace = false;
   bool wait_subscriber = false;
@@ -303,6 +305,8 @@ int main(int argc, char* argv[]) {
       flip_tta = false;
     } else if (arg == "--no-undistort-crops") {
       undistort_crops = false;
+    } else if (arg == "--enable-appearance-association") {
+      enable_appearance_association = true;
     } else if (arg == "--lossless") {
       lossless = true;
     } else if (arg == "--pace") {
@@ -330,7 +334,15 @@ int main(int argc, char* argv[]) {
     }
     stargazer::configuration cfg(config_path);
     stargazer::pipeline pipe(params);
-    pipe.run(cfg.get_nodes());
+    auto nodes = cfg.get_nodes();
+    if (enable_appearance_association) {
+      for (auto& node : nodes) {
+        if (node.get_type() == stargazer::node_type::mvpose_reconstruction) {
+          node.params["enable_appearance_association"] = true;
+        }
+      }
+    }
+    pipe.run(nodes);
     pipe.start();
     spdlog::info("Running headless pipeline from {}", config_path);
     while (!g_stop.load()) {
@@ -359,6 +371,7 @@ int main(int argc, char* argv[]) {
   reconstruct_node->set_model_dir(model_dir);
   reconstruct_node->set_flip_tta(flip_tta);
   reconstruct_node->set_undistort_crops(undistort_crops);
+  reconstruct_node->set_enable_appearance_association(enable_appearance_association);
   if (!gpu_devices.empty()) {
     reconstruct_node->set_gpu_devices(gpu_devices);
   }

@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 #include <opencv2/imgcodecs.hpp>
 
+#include "associator.hpp"
 #include "body_bias_mlp.hpp"
 #include "hand_denoise_mlp.hpp"
 #include "multiview_association.hpp"
@@ -22,6 +23,8 @@
 namespace {
 
 using namespace stargazer::mvpose;
+
+constexpr association_config_t kWithAppearance{.enable_appearance_association = true};
 
 camera_model_t make_synthetic_camera(const Eigen::Vector3d& pos, const Eigen::Vector3d& look_at,
                                      double fx = 1400.0, int w = 1920, int h = 1080) {
@@ -118,7 +121,12 @@ TEST(PosePrimitivesTest, SingleFrameAssociationFindsTwoPeople) {
     }
   }
 
-  const auto people = associate_single_frame(cams, dets);
+  int calls = 0;
+  const auto people = associate_single_frame(cams, dets, kWithAppearance, [&] {
+    ++calls;
+    return Eigen::MatrixXf();
+  });
+  EXPECT_EQ(calls, 0);
   ASSERT_EQ(people.size(), 2u);
 
   for (const auto& target : {p0, p1}) {
@@ -128,6 +136,150 @@ TEST(PosePrimitivesTest, SingleFrameAssociationFindsTwoPeople) {
     }
     EXPECT_LT(best_err, 0.02);
   }
+}
+
+TEST(PosePrimitivesTest, DuplicateBoxesAloneDoNotTriggerAppearance) {
+  const auto cams = make_five_camera_ring();
+  std::vector<std::vector<view_pose2d_t>> dets(cams.size());
+  for (size_t v = 0; v < cams.size(); ++v) {
+    for (double x : {-0.7, 0.7}) {
+      view_pose2d_t pose;
+      pose.keypoints[11] = pose.keypoints[12] = cams[v].project(Eigen::Vector3d(x, 0.9, 0));
+      pose.scores[11] = pose.scores[12] = 0.95;
+      dets[v].push_back(pose);
+    }
+  }
+  dets[2].push_back(dets[2].front());
+  int queries = 0;
+  const auto people = associate_single_frame(cams, dets, kWithAppearance, [&] {
+    ++queries;
+    return Eigen::MatrixXf();
+  });
+  EXPECT_EQ(people.size(), 2u);
+  EXPECT_EQ(queries, 0);
+}
+
+TEST(PosePrimitivesTest, CamStyleAffinityUsesFullDistanceMatrixAndSampleStdDev) {
+  Eigen::MatrixXf f(2, 3);
+  f << 1, 1, 0, 0, 0, 1;
+  const auto a = pairwise_affinity(f);
+  ASSERT_EQ(a.rows(), 3);
+  ASSERT_EQ(a.cols(), 3);
+  // Five zero distances and four squared distances of two.
+  auto expected = [](double d) {
+    return 1 / (1 + std::exp(5 * (d - 8. / 9.) / std::sqrt(10. / 9.)));
+  };
+  EXPECT_NEAR(a(0, 1), expected(0), 1e-6);
+  EXPECT_NEAR(a(0, 2), expected(2), 1e-6);
+  EXPECT_EQ(a(0, 2), a(2, 0));
+  EXPECT_EQ(pairwise_affinity(Eigen::MatrixXf::Constant(2048, 3, 0.1f)).size(), 0);
+  f(0, 0) = NAN;
+  EXPECT_EQ(pairwise_affinity(f).size(), 0);
+}
+
+class AmbiguousViewTest : public testing::Test {
+ protected:
+  const std::vector<camera_model_t> cams = make_five_camera_ring();
+  const Eigen::Vector3d target{0, 0.9, 0};
+  const Eigen::Vector3d axis = (target - cams[0].center).normalized();
+  const std::array<Eigen::Vector3d, 2> centers{target - 0.45 * axis, target + 0.45 * axis};
+  std::vector<std::vector<view_pose2d_t>> dets;
+
+  void SetUp() override {
+    // The projections coincide in view 0. Other views separate the two people.
+    dets.resize(cams.size());
+    for (size_t v = 0; v < cams.size(); ++v) {
+      for (const auto& center : centers) {
+        view_pose2d_t pose;
+        pose.keypoints[11] = pose.keypoints[12] = cams[v].project(center);
+        pose.scores[11] = pose.scores[12] = 0.95;
+        dets[v].push_back(pose);
+      }
+    }
+  }
+};
+
+TEST_F(AmbiguousViewTest, DefaultUsesGeometryEvenWithAnAppearanceProvider) {
+  EXPECT_FALSE(association_config_t{}.enable_appearance_association);
+  const auto plain = associate_single_frame(cams, dets);
+  ASSERT_EQ(plain.size(), 2u);
+  const auto disabled = associate_single_frame(cams, dets, {}, [] {
+    ADD_FAILURE() << "Appearance inference must be opt-in";
+    return Eigen::MatrixXf();
+  });
+  ASSERT_EQ(disabled.size(), plain.size());
+  for (size_t i = 0; i < plain.size(); ++i) {
+    EXPECT_EQ(disabled[i].view_detection_ids, plain[i].view_detection_ids);
+    EXPECT_EQ(disabled[i].pelvis_center, plain[i].pelvis_center);
+  }
+}
+
+TEST_F(AmbiguousViewTest, EnabledUsesReferencesFromOtherViews) {
+  for (int reverse : {0, 1}) {
+    int calls = 0;
+    auto identity = [reverse](int i) { return (i % 2) ^ (i < 2 ? reverse : 0); };
+    auto matches = associate_single_frame(cams, dets, kWithAppearance, [&] {
+      ++calls;
+      Eigen::MatrixXf a(10, 10);
+      for (int i = 0; i < 10; ++i)
+        for (int j = 0; j < 10; ++j) a(i, j) = identity(i) == identity(j) ? 1.f : 0.0001f;
+      return a;
+    });
+    EXPECT_EQ(calls, 1);
+    ASSERT_EQ(matches.size(), 2u);
+    for (const auto& m : matches) {
+      int p = (m.pelvis_center - centers[0]).norm() < 0.02 ? 0 : 1;
+      EXPECT_LT((m.pelvis_center - centers[p]).norm(), 0.02);
+      for (size_t v = 0; v < cams.size(); ++v)
+        EXPECT_EQ(m.view_detection_ids[v], identity(2 * v + p));
+    }
+  }
+}
+
+TEST_F(AmbiguousViewTest, MissingFeaturesPreserveGeometry) {
+  const auto plain = associate_single_frame(cams, dets);
+  const auto missing =
+      associate_single_frame(cams, dets, kWithAppearance, [] { return Eigen::MatrixXf(); });
+  ASSERT_EQ(missing.size(), plain.size());
+  for (size_t i = 0; i < plain.size(); ++i)
+    EXPECT_EQ(missing[i].view_detection_ids, plain[i].view_detection_ids);
+}
+
+TEST_F(AmbiguousViewTest, SinglePersonDoesNotTriggerAppearance) {
+  for (auto& view : dets) view.resize(1);
+  int calls = 0;
+  auto single = associate_single_frame(cams, dets, kWithAppearance, [&] {
+    ++calls;
+    return Eigen::MatrixXf();
+  });
+  EXPECT_EQ(single.size(), 1u);
+  EXPECT_EQ(calls, 0);
+}
+
+TEST(PosePrimitivesTest, AssociatorPreservesOrderingAcrossBatchBoundary) {
+  const std::string models = std::string(STARGAZER_SOURCE_DIR) + "/models/mvpose";
+  if (!std::filesystem::is_regular_file(models + "/associator.onnx"))
+    GTEST_SKIP() << "Missing associator.onnx";
+  associator model(models);
+  std::vector<cv::Mat> crops;
+  for (int i = 0; i < 6; ++i)
+    crops.emplace_back(90 + i, 50 + i, CV_8UC3, cv::Scalar(40 * i, 255 - 26 * i, 80 + 9 * i));
+  crops.push_back(crops.front());
+  const auto a = model.affinity(crops);
+  ASSERT_EQ(a.rows(), 7);
+  ASSERT_EQ(a.cols(), 7);
+  EXPECT_TRUE(a.allFinite());
+  EXPECT_NEAR(a(0, 6), a(0, 0), 1e-5);
+  EXPECT_GT(a(0, 6), a(0, 5));
+  if (const auto* dir = std::getenv("STARGAZER_ASSOCIATOR_GPU_DIR")) {
+    associator gpu(dir);
+    const auto b = gpu.affinity(crops);
+    ASSERT_EQ(b.rows(), 7);
+    ASSERT_EQ(b.cols(), 7);
+    EXPECT_LT((a - b).cwiseAbs().maxCoeff(), 0.02);
+  }
+  crops[1].release();
+  EXPECT_EQ(model.affinity(crops).size(), 0);
 }
 
 TEST(PosePrimitivesTest, ExtrapolateMissingLimbYupMeters) {

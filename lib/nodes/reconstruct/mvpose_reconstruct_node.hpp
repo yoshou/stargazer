@@ -48,6 +48,8 @@ using namespace coalsack;
 ///   RTMDet/RTMPose models
 /// - `flip_tta` (`bool`, default `true`) — enable horizontal Flip TTA on the 12 body joints
 /// - `undistort_crops` (`bool`, default `true`) — undistort RTMPose crops on GPU
+/// - `enable_appearance_association` (`bool`, default `false`) — use appearance features to
+///   disambiguate competing pelvis matches across views
 ///
 /// @see mvp_reconstruct_node, voxelpose_reconstruct_node, image_reconstruct_node
 class mvpose_reconstruct_node : public image_reconstruct_node {
@@ -117,6 +119,9 @@ class mvpose_reconstruct_node : public image_reconstruct_node {
 
   void set_flip_tta(bool value) { rtm_config.flip_tta = value; }
   void set_undistort_crops(bool value) { rtm_config.undistort_crops = value; }
+  void set_enable_appearance_association(bool value) {
+    assoc_config.enable_appearance_association = value;
+  }
   void set_gpu_devices(std::vector<int> devices) { rtm_config.gpu_devices = std::move(devices); }
   void set_min_pelvis_y_m(double value) { assoc_config.min_pelvis_y_m = value; }
   void set_max_pelvis_y_m(double value) { assoc_config.max_pelvis_y_m = value; }

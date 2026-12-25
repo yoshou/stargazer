@@ -144,6 +144,7 @@ else()
 endif()
 
 add_library(stargazer_mvpose
+    ${CMAKE_CURRENT_LIST_DIR}/pose/associator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/pose/mvpose.cpp
     ${CMAKE_CURRENT_LIST_DIR}/pose/robust_triangulation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/pose/multiview_association.cpp
@@ -188,6 +189,7 @@ else()
         opencv_imgproc
         opencv_calib3d
         opencv_dnn
+        $<$<BOOL:${ENABLE_ONNXRUNTIME_EXT}>:${ONNXRUNTIME_LIBS}>
         hip::host
         migraphx::c
         /opt/rocm/lib/migraphx/lib/libmigraphx_tf.so

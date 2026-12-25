@@ -232,7 +232,9 @@ def feature_render(camera_name: str, *, width: int, height: int) -> dict:
     )
 
 
-def reconstruction_nodes(model: str, cameras: list[dict], *, panoptic: bool = False) -> list[dict]:
+def reconstruction_nodes(
+    model: str, cameras: list[dict], *, panoptic: bool = False, **model_params
+) -> list[dict]:
     names = [camera["name"] for camera in cameras]
     loaders = {name: f"load_camera_{name}" if panoptic else f"load_{name}" for name in names}
     grid = dict(grid_center_x=0.0, grid_center_y=-500.0, grid_center_z=800.0) if panoptic else {}
@@ -253,6 +255,7 @@ def reconstruction_nodes(model: str, cameras: list[dict], *, panoptic: bool = Fa
             },
             properties=pose_properties(names),
             **grid,
+            **model_params,
         ),
     ]
 
@@ -284,7 +287,9 @@ def voxelpose_reconstruction_subgraph(cameras: list[dict], *, panoptic: bool = F
 
 
 def mvpose_reconstruction_subgraph(cameras: list[dict]) -> dict:
-    nodes = reconstruction_nodes("mvpose_reconstruction", cameras)
+    nodes = reconstruction_nodes(
+        "mvpose_reconstruction", cameras, enable_appearance_association=False
+    )
     nodes.append(
         node(
             "dump_reconstruction",

@@ -628,6 +628,10 @@ void build_graph_from_json(const std::vector<node_def>& nodes,
         if (node.contains_param("undistort_crops")) {
           n->set_undistort_crops(node.get_param<bool>("undistort_crops"));
         }
+        if (node.contains_param("enable_appearance_association")) {
+          n->set_enable_appearance_association(
+              node.get_param<bool>("enable_appearance_association"));
+        }
         if (node.contains_param("min_pelvis_y_m")) {
           n->set_min_pelvis_y_m(node.get_param<double>("min_pelvis_y_m"));
         }

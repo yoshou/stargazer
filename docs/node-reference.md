@@ -276,9 +276,30 @@ See [`mvpose_reconstruct_node`](../lib/nodes/reconstruct/mvpose_reconstruct_node
 | `model_dir` | string | `"../models/mvpose"` | Directory containing compiled RTMDet/RTMPose and MLP weight files |
 | `flip_tta` | bool | `true` | Enable horizontal Flip TTA on the 12 body joints |
 | `undistort_crops` | bool | `true` | Undistort RTMPose crops directly on GPU |
+| `enable_appearance_association` | bool | `false` | Use appearance features when multiple 3D candidates compete for a detection in the same frame |
 | `min_pelvis_y_m` | double | `0.30` | Minimum valid pelvis height in metres (Y-up) |
 | `max_pelvis_y_m` | double | `1.60` | Maximum valid pelvis height in metres (Y-up) |
 | `max_horizontal_radius_m` | double | `2.80` | Maximum horizontal capture radius in metres |
+
+With appearance matching disabled, MVPose uses geometry alone and skips loading the
+appearance model. Set `enable_appearance_association=True` in
+`mvpose_reconstruction_subgraph` in [the generator](../scripts/pipeline/gen_reconstruction_image.py)
+and regenerate the configuration to enable it. For a single run, pass
+`--enable-appearance-association` to `stargazer_pose_stream` with `--config`,
+`--rgb-db` or `--panoptic-dir`.
+
+When enabled, MVPose loads `associator.onnx` from `model_dir`. It compares ambiguous
+detections with unambiguous matches from other views. Features are discarded after
+each frame. If the model is missing, MVPose logs a warning and uses geometry alone.
+
+On ROCm, MVPose uses a current `associator_fp16_b5.mxr` if available and falls back
+to ONNX Runtime on the CPU otherwise. To prepare the optional GPU model in the
+default model directory, run this command from the repository root.
+
+```sh
+migraphx-driver compile --onnx models/mvpose/associator.onnx --gpu --enable-offload-copy \
+  --input-dim @input 5 3 256 128 --fp16 --binary -o models/mvpose/associator_fp16_b5.mxr
+```
 
 ### `mvp_reconstruction`
 

@@ -5,6 +5,7 @@
 #include <Eigen/Core>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -34,6 +35,7 @@ struct association_config_t {
   double min_assign_score = 0.12;
   double assign_gate_m = 0.22;
   double chain_gate_m = 0.10;
+  bool enable_appearance_association = false;
 };
 
 struct associated_person_t {
@@ -52,11 +54,15 @@ std::vector<Eigen::Vector3d> pelvis_proposals(
     const std::vector<std::vector<view_pose2d_t>>& view_detections,
     const association_config_t& config = {});
 
+// Lazy NxN appearance affinity in flattened (view, detection) order. Geometry-only callers
+// can omit it. Invoked at most once when explicitly enabled and people compete for detections.
+using appearance_query = std::function<Eigen::MatrixXf()>;
+
 // Single-frame multi-view association: proposals() followed by per-camera Hungarian assignment.
 std::vector<associated_person_t> associate_single_frame(
     const std::vector<camera_model_t>& cameras,
     const std::vector<std::vector<view_pose2d_t>>& view_detections,
-    const association_config_t& config = {});
+    const association_config_t& config = {}, const appearance_query& appearance = {});
 
 // Check per-view 12-joint chain consistency against initial triangulation (bias.py:observations()).
 // Sets consistent_views[v] = false and zeros filtered_scores[v] when a view fails the 100 mm gate.

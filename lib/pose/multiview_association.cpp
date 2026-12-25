@@ -253,10 +253,71 @@ std::vector<Eigen::Vector3d> pelvis_proposals(
   return chosen;
 }
 
+namespace {
+
+// Each unambiguous ray supplies a reference crop for its person in other cameras.
+// Compute the references before changing any cost, so camera traversal order cannot matter.
+void refine_ambiguous_costs(std::vector<Eigen::MatrixXd>& costs, const association_config_t& config,
+                            const appearance_query& appearance) {
+  if (costs.empty() || config.affinity_sigma_m <= 0) return;
+  const int people = costs.front().rows();
+  std::vector<std::vector<int>> anchors(people);
+  std::vector<int> offsets;
+  std::vector<std::vector<int>> ambiguous(costs.size());
+  int n = 0;
+  for (size_t v = 0; v < costs.size(); ++v) {
+    const auto& distances = costs[v];
+    offsets.push_back(n);
+    const auto valid = (distances.array() < config.assign_gate_m).eval();
+    const auto contested = (valid.colwise().count() > 1).eval();
+    for (int p = 0; p < people; ++p) {
+      if ((valid.row(p) && contested).any()) {
+        ambiguous[v].push_back(p);
+        continue;
+      }
+      // Duplicate boxes for just one person do not constitute an inter-person conflict.
+      if (valid.row(p).count() != 1) continue;
+      Eigen::Index d;
+      distances.row(p).minCoeff(&d);
+      anchors[p].push_back(n + d);
+    }
+    n += distances.cols();
+  }
+
+  Eigen::MatrixXf affinity;
+  for (size_t v = 0; v < costs.size(); ++v) {
+    const auto& rows = ambiguous[v];
+    if (rows.empty() ||
+        std::any_of(rows.begin(), rows.end(), [&](int p) { return anchors[p].empty(); }))
+      continue;
+    if (!affinity.size()) {
+      affinity = appearance();
+      if (affinity.rows() != n || affinity.cols() != n || !affinity.allFinite() ||
+          affinity.minCoeff() < 0 || affinity.maxCoeff() > 1)
+        return;
+    }
+    for (int p : rows) {
+      for (int d = 0; d < costs[v].cols(); ++d) {
+        double& distance = costs[v](p, d);
+        if (distance >= config.assign_gate_m) continue;
+        double similarity = 0;
+        for (int ref : anchors[p]) similarity += affinity(ref, offsets[v] + d);
+        similarity /= anchors[p].size();
+        // MVPose geometric-mean fusion. Reuse the spatial scale of pelvis-ray voting.
+        const double z = distance / config.affinity_sigma_m;
+        const double geometry = std::exp(-0.5 * z * z);
+        distance = 1.0 - std::sqrt(geometry * similarity);
+      }
+    }
+  }
+}
+
+}  // namespace
+
 std::vector<associated_person_t> associate_single_frame(
     const std::vector<camera_model_t>& cameras,
     const std::vector<std::vector<view_pose2d_t>>& view_detections,
-    const association_config_t& config) {
+    const association_config_t& config, const appearance_query& appearance) {
   const auto centers = pelvis_proposals(cameras, view_detections, config);
   if (centers.empty()) {
     return {};
@@ -272,12 +333,26 @@ std::vector<associated_person_t> associate_single_frame(
   }
 
   constexpr double kLargeCost = 1e5;
+  const auto assign_view = [&](size_t v, const Eigen::MatrixXd& cost) {
+    const auto assign = hungarian_assign(cost);
+    for (size_t p = 0; p < num_people; ++p) {
+      const int d = assign[p];
+      if (d >= 0 && cost(static_cast<Eigen::Index>(p), d) < kLargeCost) {
+        results[p].view_detection_ids[v] = d;
+      }
+    }
+  };
+
+  // Keep the geometry-only path per view. Only appearance matching needs all views at once.
+  const bool use_appearance = config.enable_appearance_association && appearance && num_people > 1;
+  std::vector<Eigen::MatrixXd> costs;
+  if (use_appearance) costs.reserve(num_views);
   for (size_t v = 0; v < num_views; ++v) {
     const size_t num_dets = view_detections[v].size();
     if (num_dets == 0) {
+      if (use_appearance) costs.emplace_back(num_people, 0);
       continue;
     }
-
     Eigen::MatrixXd cost = Eigen::MatrixXd::Constant(num_people, num_dets, kLargeCost);
     const double fx = cameras[v].K(0, 0);
 
@@ -303,14 +378,16 @@ std::vector<associated_person_t> associate_single_frame(
         }
       }
     }
-
-    const auto assign = hungarian_assign(cost);
-    for (size_t p = 0; p < num_people; ++p) {
-      const int d = assign[p];
-      if (d >= 0 && cost(static_cast<Eigen::Index>(p), d) < config.assign_gate_m) {
-        results[p].view_detection_ids[v] = d;
-      }
+    if (use_appearance) {
+      costs.push_back(std::move(cost));
+    } else {
+      assign_view(v, cost);
     }
+  }
+
+  if (use_appearance) {
+    refine_ambiguous_costs(costs, config, appearance);
+    for (size_t v = 0; v < num_views; ++v) assign_view(v, costs[v]);
   }
 
   return results;

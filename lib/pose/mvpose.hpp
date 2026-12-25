@@ -53,10 +53,13 @@ struct mvpose_inference_result {
   size_t num_joints = kNumActiveKeypoints;
 };
 
+class associator;
+
 class mvpose {
   rtm_config_t config_;
   association_config_t assoc_config_;
   std::unique_ptr<rtm_inference_backend> backend_;
+  std::unique_ptr<associator> associator_;
   body_bias_mlp body_bias_;
   hand_denoise_mlp hand_denoise_;
   bool initialized_ = false;
@@ -86,7 +89,8 @@ class mvpose {
   mvpose_inference_result reconstruct_from_detections(
       const std::vector<camera_model_t>& cameras,
       const std::vector<std::vector<view_pose2d_t>>& view_detections,
-      const std::vector<std::vector<det_box_t>>& view_boxes = {});
+      const std::vector<std::vector<det_box_t>>& view_boxes = {},
+      const appearance_query& appearance = {});
 };
 
 }  // namespace stargazer::mvpose

@@ -8,6 +8,7 @@
 #include <limits>
 #include <opencv2/calib3d.hpp>
 
+#include "associator.hpp"
 #include "robust_triangulation.hpp"
 
 namespace stargazer::mvpose {
@@ -86,6 +87,15 @@ mvpose::~mvpose() = default;
 void mvpose::ensure_initialized() {
   if (!initialized_) {
     backend_ = create_rtm_inference_backend(config_);
+    if (assoc_config_.enable_appearance_association) {
+      const auto model = std::filesystem::path(config_.model_dir) / "associator.onnx";
+      if (std::filesystem::is_regular_file(model)) {
+        associator_ = std::make_unique<associator>(
+            config_.model_dir, config_.gpu_devices.empty() ? 0 : config_.gpu_devices.front());
+      } else {
+        spdlog::warn("MVPose: {} missing, using geometry for association", model.string());
+      }
+    }
     initialized_ = true;
   }
 }
@@ -161,7 +171,29 @@ mvpose_inference_result mvpose::inference_with_matches(
     }
   }
 
-  result = reconstruct_from_detections(cam_models, view_detections, undist_boxes);
+  // The encoder uses RTMDet boxes in the original BGR frames, before pose ROI expansion.
+  appearance_query appearance;
+  if (associator_) {
+    appearance = [&]() -> Eigen::MatrixXf {
+      std::vector<cv::Mat> crops;
+      for (size_t v = 0; v < num_views; ++v) {
+        const auto& image = images_list[v];
+        for (const auto& b : raw_boxes[v]) {
+          if (!std::isfinite(b.left) || !std::isfinite(b.top) || !std::isfinite(b.right) ||
+              !std::isfinite(b.bottom))
+            return {};
+          const int x0 = std::clamp(b.left, 0.f, float(image.cols));
+          const int y0 = std::clamp(b.top, 0.f, float(image.rows));
+          const int x1 = std::clamp(b.right, 0.f, float(image.cols));
+          const int y1 = std::clamp(b.bottom, 0.f, float(image.rows));
+          if (x1 <= x0 || y1 <= y0) return {};
+          crops.push_back(image(cv::Rect(x0, y0, x1 - x0, y1 - y0)));
+        }
+      }
+      return associator_->affinity(crops);
+    };
+  }
+  result = reconstruct_from_detections(cam_models, view_detections, undist_boxes, appearance);
   for (size_t r = 0; r < pose_preds.size(); ++r) {
     const auto [v, d] = request_meta[r];
     if (v < result.views.size() && d < result.views[v].poses.size()) {
@@ -175,7 +207,7 @@ mvpose_inference_result mvpose::inference_with_matches(
 mvpose_inference_result mvpose::reconstruct_from_detections(
     const std::vector<camera_model_t>& cameras,
     const std::vector<std::vector<view_pose2d_t>>& view_detections,
-    const std::vector<std::vector<det_box_t>>& view_boxes) {
+    const std::vector<std::vector<det_box_t>>& view_boxes, const appearance_query& appearance) {
   mvpose_inference_result result;
   result.num_joints = kNumActiveKeypoints;
 
@@ -214,7 +246,8 @@ mvpose_inference_result mvpose::reconstruct_from_detections(
   }
 
   // Stage 4: Stateless single-frame multi-view association (pelvis-ray voting + Hungarian).
-  const auto associated = associate_single_frame(cameras, view_detections, assoc_config_);
+  const auto associated =
+      associate_single_frame(cameras, view_detections, assoc_config_, appearance);
   const double nan_val = std::numeric_limits<double>::quiet_NaN();
 
   for (const auto& assoc : associated) {
