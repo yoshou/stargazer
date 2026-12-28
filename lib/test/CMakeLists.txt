@@ -1,5 +1,13 @@
 find_package(GTest CONFIG REQUIRED)
 
+add_executable(test_ir_reconstruction
+    ${CMAKE_CURRENT_LIST_DIR}/test_ir_reconstruction.cpp
+)
+target_include_directories(test_ir_reconstruction PRIVATE ${CMAKE_SOURCE_DIR}/coalsack/include)
+target_link_libraries(test_ir_reconstruction PRIVATE GTest::gtest_main stargazer opencv_calib3d)
+target_compile_features(test_ir_reconstruction PRIVATE cxx_std_20)
+add_test(NAME test_ir_reconstruction COMMAND test_ir_reconstruction)
+
 add_executable(test_config
     ${CMAKE_CURRENT_LIST_DIR}/test_config.cpp
     ${CMAKE_SOURCE_DIR}/lib/core/config.cpp

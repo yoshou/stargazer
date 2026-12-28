@@ -273,6 +273,7 @@ target_link_libraries(stargazer_ir_reconstruct
     PRIVATE
     stargazer
     opencv_core
+    opencv_imgcodecs
     opencv_imgproc
     opencv_calib3d
     unofficial::sqlite3::sqlite3

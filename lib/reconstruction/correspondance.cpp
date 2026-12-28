@@ -1,81 +1,19 @@
 #include "correspondance.hpp"
 
+#include <algorithm>
 #include <boost/graph/adjacency_list.hpp>
 #include <boost/graph/graphviz.hpp>
 #include <boost/graph/undirected_graph.hpp>
-#include <chrono>
+#include <cmath>
 #include <map>
-#include <nanoflann.hpp>
 #include <opencv2/opencv.hpp>
-#include <tuple>
 #include <unordered_set>
 #include <vector>
 
 #include "parameters.hpp"
 #include "triangulation.hpp"
-#include "utils.hpp"
 
 namespace stargazer::reconstruction {
-static glm::mat3 calculate_fundametal_matrix(const glm::mat3& camera_mat1,
-                                             const glm::mat3& camera_mat2,
-                                             const glm::mat4& camera_pose1,
-                                             const glm::mat4& camera_pose2) {
-  const auto pose = camera_pose2 * glm::inverse(camera_pose1);
-
-  const auto R = glm::mat3(pose);
-  const auto t = glm::vec3(pose[3]);
-
-  const auto Tx = glm::mat3(0, -t[2], t[1], t[2], 0, -t[0], -t[1], t[0], 0);
-
-  const auto E = Tx * R;
-
-  const auto F = glm::inverse(glm::transpose(camera_mat2)) * E * glm::inverse(camera_mat1);
-
-  return F;
-}
-
-static glm::mat3 calculate_fundametal_matrix(const camera_t& camera1, const camera_t& camera2) {
-  const auto camera_mat1 = camera1.intrin.get_matrix();
-  const auto camera_mat2 = camera2.intrin.get_matrix();
-
-  return calculate_fundametal_matrix(camera_mat1, camera_mat2, camera1.extrin.transform_matrix(),
-                                     camera2.extrin.transform_matrix());
-}
-
-static glm::vec3 compute_correspond_epiline(const glm::mat3& F, const glm::vec2& p) {
-  const auto l = F * glm::vec3(p, 1.f);
-  return l;
-}
-
-static size_t find_nearest_point(const glm::vec2& pt, const std::vector<glm::vec2>& pts,
-                                 double thresh, float& dist) {
-  size_t idx = pts.size();
-  auto min_dist = std::numeric_limits<float>::max();
-  for (size_t i = 0; i < pts.size(); i++) {
-    auto pt2 = pts[i];
-
-    if (pt2.x < 0 || pt2.y < 0) {
-      continue;
-    }
-
-    const auto dist = glm::dot(pt - pt2, pt - pt2);
-
-    if (dist < min_dist && dist < thresh * thresh) {
-      min_dist = dist;
-      idx = i;
-    }
-  }
-
-  dist = min_dist;
-
-  return idx;
-}
-
-struct edge_t {
-  std::size_t u, v;
-  float w;
-};
-
 template <typename F>
 static void dfs(const adj_list_t& adj, std::size_t v, std::vector<std::uint32_t>& visited, F pred) {
   visited[v] = 1;
@@ -135,15 +73,6 @@ bool has_soft_correspondance(const std::vector<node_t>& nodes, const node_index_
   }
 
   return false;
-}
-
-static float compute_diff_camera_angle(const camera_t& camera1, const camera_t& camera2) {
-  const auto r1 = glm::mat3(camera1.extrin.transform_matrix());
-  const auto r2 = glm::mat3(camera2.extrin.transform_matrix());
-
-  const auto r = glm::transpose(r1) * r2;
-  const auto r_quat = glm::quat_cast(r);
-  return glm::angle(r_quat);
 }
 
 void remove_ambiguous_observations(const std::vector<node_t>& nodes, adj_list_t& adj,
@@ -253,292 +182,206 @@ void compute_hard_correspondance(const std::vector<node_t>& nodes, adj_list_t& a
   adj = new_adj;
 }
 
-static cv::Mat glm2cv_mat3(const glm::mat4& m) {
-  cv::Mat ret(3, 3, CV_32F);
-  for (std::size_t i = 0; i < 3; i++) {
-    for (std::size_t j = 0; j < 3; j++) {
-      ret.at<float>(i, j) = m[j][i];
-    }
-  }
-  return ret;
-}
-
-static glm::vec2 undistort(const glm::vec2& pt, const camera_t& camera) {
-  auto pts = std::vector<cv::Point2f>{cv::Point2f(pt.x, pt.y)};
-  cv::Mat m = glm2cv_mat3(camera.intrin.get_matrix());
-  cv::Mat coeffs(5, 1, CV_32F);
-  for (int i = 0; i < 5; i++) {
-    coeffs.at<float>(i) = camera.intrin.coeffs[i];
-  }
-
-  std::vector<cv::Point2f> norm_pts;
-  cv::undistortPoints(pts, norm_pts, m, coeffs);
-
-  return glm::vec2(norm_pts[0].x, norm_pts[0].y);
-}
-
-static glm::vec2 project_undistorted(const glm::vec2& pt, const camera_t& camera) {
-  const auto p = camera.intrin.get_matrix() * glm::vec3(pt.x, pt.y, 1.0f);
-  return glm::vec2(p.x / p.z, p.y / p.z);
-}
-
-struct point_cloud_2d {
-  using point_type = glm::vec2;
-  using index_type = std::size_t;
-  using distance_type = float;
-
- private:
-  typedef nanoflann::KDTreeSingleIndexAdaptor<nanoflann::L2_Simple_Adaptor<float, point_cloud_2d>,
-                                              point_cloud_2d, 2, /* dim */
-                                              index_type>
-      kd_tree_t;
-
-  std::unique_ptr<kd_tree_t> index;
-
- public:
-  std::vector<point_type> points;
-
-  inline std::size_t kdtree_get_point_count() const { return points.size(); }
-
-  inline float kdtree_get_pt(const std::size_t idx, const std::size_t dim) const {
-    return points[idx][dim];
-  }
-
-  template <class BoundingBox>
-  inline bool kdtree_get_bbox(BoundingBox& /* bb */) const {
-    return false;
-  }
-
-  point_cloud_2d() {}
-  explicit point_cloud_2d(const std::vector<point_type>& points) : points(points) {
-    index = std::make_unique<kd_tree_t>(
-        2 /*dim*/, *this, nanoflann::KDTreeSingleIndexAdaptorParams(1024 /* max leaf */));
-  }
-
-  void build_index() { index->buildIndex(); }
-
-  inline point_type operator[](std::size_t index) const { return points[index]; }
-
-  inline std::size_t size() const { return points.size(); }
-
-  std::size_t knn_search(const point_type& query_pt, std::size_t num_points,
-                         index_type* result_index, float* result_distsq) const {
-    return index->knnSearch(&query_pt[0], num_points, &result_index[0], &result_distsq[0]);
-  }
-
-  std::size_t radius_search(const point_type& query_pt, float radius,
-                            std::vector<std::pair<index_type, float>>& result) const {
-#if NANOFLANN_VERSION >= 0x150
-    nanoflann::SearchParameters params;
-    params.sorted = true;
-
-    std::vector<nanoflann::ResultItem<index_type, distance_type>> founds;
-    const auto found_size = index->radiusSearch(&query_pt[0], radius, founds, params);
-
-    for (const auto& found : founds) {
-      result.push_back(std::make_pair(found.first, found.second));
-    }
-
-    return found_size;
-#else
-    nanoflann::SearchParams params;
-    params.sorted = true;
-    return index->radiusSearch(&query_pt[0], radius, result, params);
-#endif
-  }
+namespace {
+struct ray_t {
+  glm::dvec3 origin;
+  glm::dvec3 direction;
+  glm::vec2 pixel;
 };
 
-static glm::vec2 epipoloar_transfer(const camera_t& c3, const glm::mat3& f1, const glm::mat3& f2,
-                                    const glm::vec2& pt1, const glm::vec2& pt2) {
-  const auto line1 = compute_correspond_epiline(f1, pt1);
-  const auto line2 = compute_correspond_epiline(f2, pt2);
+struct candidate_t {
+  glm::dvec3 position;
+  node_index_list_t observations;
+  double error;
+  size_t first, second;
+};
 
-  const auto num = line1.x * line2.y - line2.x * line1.y;
+// Choose at most one detection per camera in undistorted pixel space.
+double collect(const glm::dvec3& position, const std::vector<camera_t>& cameras,
+               const std::vector<ray_t>& rays, const std::vector<size_t>& offsets, double radius,
+               node_index_list_t& indices) {
+  indices.clear();
+  double error = 0;
+  for (size_t c = 0; c < cameras.size(); ++c) {
+    const auto& camera = cameras[c];
+    const auto p = camera.extrin.rotation * glm::vec3(position) + camera.extrin.translation;
+    if (!(p.z > 0)) continue;
+    const auto& k = camera.intrin;
+    const glm::vec2 projection(k.fx * p.x / p.z + k.cx, k.fy * p.y / p.z + k.cy);
+    float best = radius * radius;
+    size_t nearest = rays.size();
+    for (size_t i = offsets[c]; i < offsets[c + 1]; ++i) {
+      const auto d = rays[i].pixel - projection;
+      const auto squared = glm::dot(d, d);
+      if (squared < best) {
+        best = squared;
+        nearest = i;
+      }
+    }
+    if (nearest != rays.size()) {
+      indices.push_back(nearest);
+      error += best;
+    }
+  }
+  return error;
+}
 
-  const glm::vec2 pt3((line1.y * line2.z - line2.y * line1.z) / num,
-                      (line2.x * line1.z - line1.x * line2.z) / num);
+// Minimize distance to each ray in the common calibration space. Limit
+// the influence of observations with a large projected residual.
+bool refine(glm::dvec3& position, const node_index_list_t& indices, const std::vector<ray_t>& rays,
+            const std::vector<node_t>& nodes, const std::vector<camera_t>& cameras) {
+  glm::dmat3 normal(0.0);
+  glm::dvec3 rhs(0.0);
+  for (auto i : indices) {
+    const auto& ray = rays[i];
+    const auto& camera = cameras[nodes[i].camera_idx];
+    const auto p = camera.extrin.rotation * glm::vec3(position) + camera.extrin.translation;
+    if (!(p.z > 0)) return false;
+    const auto& k = camera.intrin;
+    const auto scale = (k.fx + k.fy) / (2.0 * p.z);
+    const auto projector = glm::dmat3(1.0) - glm::outerProduct(ray.direction, ray.direction);
+    const auto residual = projector * (position - ray.origin) * scale;
+    const auto weight = 1.0 / (1.0 + glm::dot(residual, residual) / 2.25);
+    normal += weight * projector;
+    rhs += weight * (projector * ray.origin);
+  }
+  if (!(glm::determinant(normal) > 0)) return false;
+  position = glm::inverse(normal) * rhs;
+  return std::isfinite(position.x) && std::isfinite(position.y) && std::isfinite(position.z);
+}
+}  // namespace
 
-  if (pt3.x < 0 || pt3.x >= c3.width || pt3.y < 0 || pt3.y >= c3.height) {
-    return glm::vec2(-1);
+std::vector<marker_match_t> match_markers(const std::vector<std::vector<glm::vec2>>& pts,
+                                          const std::vector<camera_t>& cameras,
+                                          std::vector<node_t>& nodes, double screen_thresh) {
+  nodes.clear();
+  if (cameras.size() < 2 || cameras.size() != pts.size() || !(screen_thresh > 0)) return {};
+  std::vector<ray_t> rays;
+  std::vector<size_t> offsets{0};
+  for (size_t c = 0; c < cameras.size(); ++c) {
+    const auto& camera = cameras[c];
+    const auto& k = camera.intrin;
+    const auto rotation = glm::transpose(glm::dmat3(camera.extrin.rotation));
+    const auto origin = -(rotation * glm::dvec3(camera.extrin.translation));
+    std::vector<cv::Point2f> pixels;
+    for (size_t i = 0; i < pts[c].size(); ++i) {
+      const auto pt = pts[c][i];
+      if (!(pt.x >= 0 && pt.y >= 0) || !std::isfinite(pt.x) || !std::isfinite(pt.y)) continue;
+      pixels.emplace_back(pt.x, pt.y);
+      nodes.push_back({pt, c, i});
+    }
+    if (!pixels.empty()) {
+      cv::Mat intrinsic, distortion;
+      get_cv_intrinsic(k, intrinsic, distortion);
+      std::vector<cv::Point2f> normalized;
+      cv::undistortPoints(pixels, normalized, intrinsic, distortion);
+      for (const auto& p : normalized) {
+        const auto direction = glm::normalize(rotation * glm::dvec3(p.x, p.y, 1));
+        rays.push_back({origin, direction, {k.fx * p.x + k.cx, k.fy * p.y + k.cy}});
+      }
+    }
+    offsets.push_back(rays.size());
   }
 
-  return pt3;
+  const size_t minimum = std::min<size_t>(3, cameras.size());
+  std::vector<candidate_t> candidates;
+  node_index_list_t indices;
+  // The closest points on two rays provide a seed. Near-parallel rays
+  // have poor depth precision even if the cameras face different directions.
+  constexpr double min_sine_squared = 0.0076;  // 5 degrees
+  for (size_t i = 0; i < rays.size(); ++i) {
+    const auto& a = rays[i];
+    const auto& k = cameras[nodes[i].camera_idx].intrin;
+    for (size_t c = nodes[i].camera_idx + 1; c < cameras.size(); ++c) {
+      if (offsets[c] == offsets[c + 1]) continue;
+      const auto delta = rays[offsets[c]].origin - a.origin;
+      const auto plane = glm::cross(a.direction, delta);
+      const auto& other = cameras[c].intrin;
+      const double tolerance = screen_thresh * (1.0 / k.fx + 1.0 / other.fx);
+      const double limit = glm::dot(plane, plane) * tolerance * tolerance;
+      for (size_t j = offsets[c]; j < offsets[c + 1]; ++j) {
+        const auto& b = rays[j];
+        const double epipolar = glm::dot(plane, b.direction);
+        if (epipolar * epipolar > limit) continue;
+        const double cosine = glm::dot(a.direction, b.direction);
+        const double denom = 1.0 - cosine * cosine;
+        if (!(denom > min_sine_squared)) continue;
+        const double u = glm::dot(a.direction, delta);
+        const double v = glm::dot(b.direction, delta);
+        const double da = (u - cosine * v) / denom;
+        const double db = (cosine * u - v) / denom;
+        if (da <= 0 || db <= 0) continue;
+        const auto seed = (a.origin + da * a.direction + b.origin + db * b.direction) * 0.5;
+        const double cost = collect(seed, cameras, rays, offsets, screen_thresh, indices);
+        if (indices.size() < minimum || !std::binary_search(indices.begin(), indices.end(), i) ||
+            !std::binary_search(indices.begin(), indices.end(), j))
+          continue;
+        candidates.push_back({seed, indices, cost, i, j});
+      }
+    }
+  }
+
+  std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+    if (a.observations.size() != b.observations.size())
+      return a.observations.size() > b.observations.size();
+    return a.error < b.error;
+  });
+
+  std::vector<marker_match_t> matches;
+  std::vector<bool> claimed(nodes.size());
+  for (const auto& candidate : candidates) {
+    if (claimed[candidate.first] || claimed[candidate.second]) continue;
+    auto position = candidate.position;
+    indices = candidate.observations;
+    // Occlusion in one image must not veto a separate set of valid rays.
+    const auto unavailable = [&](size_t i) { return claimed[i]; };
+    std::erase_if(indices, unavailable);
+    if (indices.size() < minimum) continue;
+    if (!refine(position, indices, rays, nodes, cameras)) continue;
+    // After the seed has independent support, include less precise views
+    // of the same marker before they can form a second, displaced estimate.
+    collect(position, cameras, rays, offsets, screen_thresh * 1.5, indices);
+    std::erase_if(indices, unavailable);
+    if (indices.size() < minimum) continue;
+    if (!refine(position, indices, rays, nodes, cameras)) continue;
+    for (auto i : indices) claimed[i] = true;
+    // Separate camera groups can each reconstruct the same highlight. Join
+    // close estimates only when no camera has resolved two distinct spots.
+    constexpr double merge_distance = 0.01;  // calibration space
+    auto same_marker = [&](const marker_match_t& match) {
+      const auto d = position - glm::dvec3(match.position);
+      if (glm::dot(d, d) >= merge_distance * merge_distance) return false;
+      for (auto i : indices) {
+        for (auto j : match.observations) {
+          if (nodes[i].camera_idx == nodes[j].camera_idx) return false;
+        }
+      }
+      return true;
+    };
+    const auto previous = std::find_if(matches.begin(), matches.end(), same_marker);
+    if (previous == matches.end()) {
+      matches.push_back({glm::vec3(position), indices});
+    } else {
+      auto estimate = glm::dvec3(previous->position);
+      auto& support = previous->observations;
+      support.insert(support.end(), indices.begin(), indices.end());
+      if (refine(estimate, support, rays, nodes, cameras)) previous->position = estimate;
+    }
+  }
+  return matches;
 }
 
 void find_correspondance(const std::vector<std::vector<glm::vec2>>& pts,
                          const std::vector<camera_t>& cameras, std::vector<node_t>& nodes,
                          adj_list_t& adj, double screen_thresh) {
-  std::vector<std::pair<std::size_t, std::size_t>> camera_pairs;
-
-  std::vector<std::vector<glm::vec2>> undist_pts(pts.size());
-  std::vector<std::vector<glm::vec2>> undist_norm_pts(pts.size());
-  for (std::size_t i = 0; i < pts.size(); i++) {
-    for (std::size_t j = 0; j < pts[i].size(); j++) {
-      if (pts[i][j].x < 0 || pts[i][j].y < 0) {
-        undist_pts[i].push_back(glm::vec2(-1, -1));
-        undist_norm_pts[i].push_back(glm::vec2(-1, -1));
-        continue;
-      }
-      const auto pt = undistort(pts[i][j], cameras[i]);
-      undist_pts[i].push_back(project_undistorted(pt, cameras[i]));
-      undist_norm_pts[i].push_back(pt);
-    }
-  }
-
-#if 0
-        std::vector<std::shared_ptr<point_cloud_2d>> clouds;
-        for (std::size_t i = 0; i < pts.size(); i++)
-        {
-            auto cloud = std::make_shared<point_cloud_2d>(undist_pts[i]);
-            cloud->build_index();
-            clouds.push_back(cloud);
-        }
-#endif
-
-  for (std::size_t c1 = 0; c1 < cameras.size(); c1++) {
-    for (std::size_t c2 = c1 + 1; c2 < cameras.size(); c2++) {
-      camera_pairs.push_back(std::make_pair(c1, c2));
-    }
-  }
-
-  std::vector<std::vector<float>> camera_diff_angles(cameras.size());
-  std::vector<std::vector<glm::mat3>> f_mats(cameras.size());
-
-  for (std::size_t c1 = 0; c1 < cameras.size(); c1++) {
-    camera_diff_angles[c1].resize(cameras.size());
-    f_mats[c1].resize(cameras.size());
-    for (std::size_t c2 = 0; c2 < cameras.size(); c2++) {
-      camera_diff_angles[c1][c2] = compute_diff_camera_angle(cameras[c1], cameras[c2]);
-      f_mats[c1][c2] = calculate_fundametal_matrix(cameras[c1], cameras[c2]);
-    }
-  }
-
-  std::vector<edge_t> edges;
-  std::vector<std::size_t> node_offsets;
-  for (std::size_t i = 0; i < pts.size(); i++) {
-    node_offsets.push_back(nodes.size());
-
-    for (std::size_t j = 0; j < pts[i].size(); j++) {
-      nodes.push_back(node_t{pts[i][j], i, j});
-    }
-  }
-
-  const auto min_angle = 5;
-
-  for (auto [c1, c2] : camera_pairs) {
-    if (camera_diff_angles[c1][c2] < glm::pi<double>() / 180.0 * min_angle) {
-      continue;
-    }
-    const auto F = calculate_fundametal_matrix(cameras[c1], cameras[c2]);
-
-    for (std::size_t i = 0; i < pts[c1].size(); i++) {
-      const auto pt1 = undist_pts[c1][i];
-
-      if (pt1.x < 0 || pt1.y < 0) {
-        continue;
-      }
-
-      const auto line = compute_correspond_epiline(F, pt1);
-      // const auto line = compute_correspond_epiline(cameras[c1], cameras[c2], pt1);
-
-      for (std::size_t j = 0; j < pts[c2].size(); j++) {
-        const auto pt2 = undist_pts[c2][j];
-
-        if (pt2.x < 0 || pt2.y < 0) {
-          continue;
-        }
-
-        const auto dist = distance_sq_line_point(line, pt2);
-
-        if (dist > screen_thresh * screen_thresh) {
-          continue;
-        }
-
-        // const auto marker = triangulate(pts[c1][i], pts[c2][j], cameras[c1], cameras[c2]);
-        // const auto marker = triangulate_undistorted(undist_norm_pts[c1][i],
-        // undist_norm_pts[c2][j], cameras[c1], cameras[c2]);
-
-        float nearest_pt_dist_acc = dist;
-        size_t nearest_pt_dist_count = 1;
-
-        std::vector<std::size_t> observed_cameras = {c1, c2};
-
-        for (size_t c3 = 0; c3 < cameras.size(); c3++) {
-          bool is_dup_camera = false;
-          for (const auto& obs_camera : observed_cameras) {
-            if (obs_camera == c3) {
-              is_dup_camera = true;
-              break;
-            }
-            if (camera_diff_angles[obs_camera][c3] < glm::pi<double>() / 180.0 * min_angle) {
-              is_dup_camera = true;
-              break;
-            }
-          }
-
-          if (is_dup_camera) {
-            continue;
-          }
-
-          // const auto pt = project_undist(cameras[c3], marker);
-          const auto pt = epipoloar_transfer(cameras[c3], f_mats[c1][c3], f_mats[c2][c3],
-                                             undist_pts[c1][i], undist_pts[c2][j]);
-
-          if (pt.x < 0 || pt.y < 0) {
-            continue;
-          }
-
-          if (pts[c3].size() == 0) {
-            continue;
-          }
-
-#if 0
-                        float nearest_pt_dist_sq = std::numeric_limits<float>::max();
-                        const auto nearest_pt_idx = pts[c3].size();
-                        clouds[c3]->knn_search(pt, 1, &nearest_pt_idx, &nearest_pt_dist_sq);
-#else
-          float nearest_pt_dist_sq = std::numeric_limits<float>::max();
-          const auto nearest_pt_idx =
-              find_nearest_point(pt, undist_pts[c3], screen_thresh, nearest_pt_dist_sq);
-#endif
-
-          if (nearest_pt_dist_sq >= screen_thresh * screen_thresh) {
-            continue;
-          }
-
-          if (nearest_pt_idx >= pts[c3].size()) {
-            continue;
-          }
-
-          const auto nearest_pt_dist = std::sqrt(nearest_pt_dist_sq);
-
-          nearest_pt_dist_acc += nearest_pt_dist;
-          nearest_pt_dist_count++;
-
-          observed_cameras.push_back(c3);
-        }
-
-        float nearest_pt_dist = nearest_pt_dist_acc / nearest_pt_dist_count;
-        if (nearest_pt_dist_count <= 1) {
-          nearest_pt_dist = std::numeric_limits<float>::max();
-        }
-
-        if (nearest_pt_dist > screen_thresh) {
-          continue;
-        }
-
-        const auto u = node_offsets[c1] + i;
-        const auto v = node_offsets[c2] + j;
-        edges.push_back(edge_t{u, v, static_cast<float>(nearest_pt_dist_count)});
+  const auto matches = match_markers(pts, cameras, nodes, screen_thresh);
+  adj.assign(nodes.size(), {});
+  for (const auto& match : matches) {
+    for (auto i : match.observations) {
+      for (auto j : match.observations) {
+        if (i != j) adj[i].push_back(j);
       }
     }
-  }
-
-  adj.clear();
-  adj.resize(nodes.size());
-  for (const auto& edge : edges) {
-    adj[edge.u].push_back(edge.v);
-    adj[edge.v].push_back(edge.u);
   }
 }
 

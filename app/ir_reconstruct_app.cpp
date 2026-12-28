@@ -17,17 +17,58 @@
 #include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
+#include "coalsack/ext/blob_detector.h"
 #include "coalsack/util/syncer.h"
 #include "parameters.hpp"
 #include "reconstruction.hpp"
 
 namespace {
+
+// Keep the original observations when the camera didn't record a usable image.
+// The compressed IR stream can still resolve small highlights missed by the
+// circularity filter on the camera. Multi-view matching verifies new detections.
+void refine_markers(const std::vector<uchar>& encoded, const stargazer::camera_t& camera,
+                    std::vector<glm::vec2>& points) {
+  cv::Mat gray;
+  try {
+    gray = cv::imdecode(encoded, cv::IMREAD_GRAYSCALE);
+  } catch (const cv::Exception&) {
+    return;
+  }
+  if (gray.empty() || gray.cols != static_cast<int>(camera.width) ||
+      gray.rows != static_cast<int>(camera.height))
+    return;
+
+  coalsack::blob_detector detector(gray.data, gray.cols, gray.rows, gray.step);
+  detector.min_threshold = 60;
+  detector.max_threshold = 140;
+  detector.step_threshold = 25;
+  detector.min_area = 3;
+  detector.max_area = 1000;
+  detector.min_circularity = 0.55;
+  detector.min_dist_between_blobs = 1;
+  std::vector<coalsack::circle_t> blobs;
+  detector.detect(blobs);
+  for (const auto& blob : blobs) {
+    const glm::vec2 center(blob.p.x, blob.p.y);
+    auto near = std::find_if(points.begin(), points.end(), [&](const glm::vec2& p) {
+      const auto delta = center - p;
+      return glm::dot(delta, delta) < 9.0f;
+    });
+    if (near == points.end()) {
+      points.push_back(center);
+    } else if (glm::distance(*near, center) < 1.0f) {
+      *near = center;
+    }
+  }
+}
 
 std::string format_camera_id(int cam_num) {
   char buf[32];
@@ -56,7 +97,7 @@ void print_usage(const char* prog) {
   std::cout
       << "Usage: " << prog << " --db <capture.db> --calib <parameters_ir.json> --output <out.bin>\n"
       << "Options:\n"
-      << "  --db <path>               SQLite capture database with marker_<N> topics (required)\n"
+      << "  --db <path>               SQLite capture with marker_<N> or image_<N> IR topics\n"
       << "  --calib <path>            Stargazer IR parameters JSON (required)\n"
       << "  --output <path>           Output MK3D binary file (required)\n"
       << "  --cameras <csv>           Comma-separated 1-based camera indices (default: 1..20)\n"
@@ -139,7 +180,7 @@ int main(int argc, char* argv[]) {
   const glm::mat4 axis = std::get<stargazer::scene_t>(params.at("scene")).axis;
   spdlog::info("Loaded {} IR cameras and scene axis from {}", cameras.size(), calib_path);
 
-  // 2. Read all marker_<idx> messages in a single pass from SQLite.
+  // 2. Read the IR image and marker streams in one pass.
   sqlite3* db = nullptr;
   if (sqlite3_open_v2(db_path.c_str(), &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr) !=
       SQLITE_OK) {
@@ -159,26 +200,36 @@ int main(int argc, char* argv[]) {
     sqlite3_finalize(stmt);
   }
 
-  std::unordered_map<int64_t, size_t> topic_to_cam_idx;
+  std::unordered_map<int64_t, size_t> marker_topics, image_topics;
+  std::vector<bool> has_markers(cameras.size());
   std::string in_clause;
-  for (size_t c = 0; c < cam_indices.size(); ++c) {
-    const std::string topic_name = "marker_" + std::to_string(cam_indices[c]);
-    sqlite3_stmt* stmt = nullptr;
-    sqlite3_prepare_v2(db, "SELECT id FROM topics WHERE name = ?", -1, &stmt, nullptr);
-    sqlite3_bind_text(stmt, 1, topic_name.c_str(), -1, SQLITE_STATIC);
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-      const int64_t tid = sqlite3_column_int64(stmt, 0);
-      topic_to_cam_idx[tid] = c;
-      if (!in_clause.empty()) in_clause += ",";
-      in_clause += std::to_string(tid);
-    } else {
-      spdlog::warn("Topic {} not found in {}", topic_name, db_path);
-    }
-    sqlite3_finalize(stmt);
+  sqlite3_stmt* lookup = nullptr;
+  if (sqlite3_prepare_v2(db, "SELECT id FROM topics WHERE name = ?", -1, &lookup, nullptr) !=
+      SQLITE_OK) {
+    spdlog::error("Cannot read camera topics: {}", sqlite3_errmsg(db));
+    sqlite3_close(db);
+    return 1;
   }
-
-  if (topic_to_cam_idx.size() < 2) {
-    spdlog::error("Fewer than 2 marker topics found in {}", db_path);
+  size_t available = 0;
+  for (size_t c = 0; c < cam_indices.size(); ++c) {
+    const auto find_topic = [&](const std::string& prefix, auto& topics) {
+      const auto name = prefix + std::to_string(cam_indices[c]);
+      sqlite3_reset(lookup);
+      sqlite3_bind_text(lookup, 1, name.c_str(), -1, SQLITE_TRANSIENT);
+      if (sqlite3_step(lookup) != SQLITE_ROW) return false;
+      const auto id = sqlite3_column_int64(lookup, 0);
+      if (!topics.emplace(id, c).second) return false;
+      if (!in_clause.empty()) in_clause += ",";
+      in_clause += std::to_string(id);
+      return true;
+    };
+    has_markers[c] = find_topic("marker_", marker_topics);
+    const bool has_images = find_topic("image_", image_topics);
+    if (has_markers[c] || has_images) ++available;
+  }
+  sqlite3_finalize(lookup);
+  if (available < 2) {
+    spdlog::error("Fewer than 2 IR camera streams found in {}", db_path);
     sqlite3_close(db);
     return 1;
   }
@@ -214,16 +265,55 @@ int main(int argc, char* argv[]) {
       return 1;
     }
 
+    // The marker stream, if present, defines the timeline. Batch JPEGs to bound memory,
+    // joining by exact camera and timestamp regardless of SQLite insertion order.
+    std::map<std::pair<double, size_t>, std::vector<uchar>> images;
+    size_t batch_start = 0;
+    const auto process_batch = [&]() {
+      std::atomic<size_t> next{batch_start};
+      const auto& batch = images;
+      std::vector<std::thread> workers;
+      if (!batch.empty()) {
+        for (size_t t = 0; t < std::min(num_threads, events.size() - batch_start); ++t) {
+          workers.emplace_back([&]() {
+            while (true) {
+              const size_t i = next.fetch_add(1);
+              if (i >= events.size()) break;
+              auto& event = events[i];
+              auto it = batch.find({event.timestamp_ms, event.cam_idx});
+              if (it == batch.end()) continue;
+              refine_markers(it->second, cameras[event.cam_idx], event.points);
+            }
+          });
+        }
+      }
+      for (auto& w : workers) w.join();
+      batch_start = events.size();
+      images.clear();
+    };
+
+    double last_timestamp = 0;
     size_t rows = 0;
     while (sqlite3_step(stmt) == SQLITE_ROW) {
       const int64_t row_id = sqlite3_column_int64(stmt, 0);
       const int64_t tid = sqlite3_column_int64(stmt, 1);
       const double ts_ms = sqlite3_column_double(stmt, 2);
+      if (ts_ms != last_timestamp && images.size() >= 2048) process_batch();
+      last_timestamp = ts_ms;
+      if (auto image = image_topics.find(tid); image != image_topics.end()) {
+        const auto* data = static_cast<const uchar*>(sqlite3_column_blob(stmt, 3));
+        const auto size = sqlite3_column_bytes(stmt, 3);
+        if (data && size > 0) {
+          images[{ts_ms, image->second}].assign(data, data + size);
+          if (!has_markers[image->second]) events.push_back({ts_ms, image->second, row_id, {}});
+        }
+        continue;
+      }
       const char* txt = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
       const int len = sqlite3_column_bytes(stmt, 3);
 
-      auto it = topic_to_cam_idx.find(tid);
-      if (it == topic_to_cam_idx.end() || !txt || len <= 0) continue;
+      auto it = marker_topics.find(tid);
+      if (it == marker_topics.end() || !txt || len <= 0) continue;
 
       marker_event_t ev;
       ev.timestamp_ms = ts_ms;
@@ -242,6 +332,7 @@ int main(int argc, char* argv[]) {
         spdlog::info("Loaded {} marker messages...", rows);
       }
     }
+    process_batch();
     sqlite3_finalize(stmt);
   }
   sqlite3_close(db);

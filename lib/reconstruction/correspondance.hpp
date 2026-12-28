@@ -16,6 +16,15 @@ using node_index_list_t = std::vector<size_t>;
 
 using adj_list_t = std::vector<node_index_list_t>;
 
+struct marker_match_t {
+  glm::vec3 position;
+  node_index_list_t observations;
+};
+
+std::vector<marker_match_t> match_markers(const std::vector<std::vector<glm::vec2>>& pts,
+                                          const std::vector<camera_t>& cameras,
+                                          std::vector<node_t>& nodes, double screen_thresh);
+
 void compute_observations(const adj_list_t& adj, std::vector<node_index_list_t>& connected_graphs);
 
 bool has_soft_correspondance(const std::vector<node_t>& nodes, const node_index_list_t& graph);
